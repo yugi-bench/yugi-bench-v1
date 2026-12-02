@@ -62,13 +62,16 @@ RUN git -c core.filemode=false init premake \
  && install -m 0755 bin/release/premake5 /usr/local/bin/premake5 \
  && cd .. && rm -rf premake
 
-# 1. ygopro-core (with the lua submodule) at the pinned SHA.
+# 1. ygopro-core (with the lua submodule) at the pinned SHA, with patches/ygopro-core/ applied as setup.sh applies
+#    them (each patch says why).
+COPY patches/ygopro-core/ /build/patches/ygopro-core/
 RUN git -c core.filemode=false init ygopro-core \
  && cd ygopro-core \
  && git remote add origin "$OCGCORE_REPO" \
  && git fetch --depth 1 origin "$OCGCORE_REF" \
  && git checkout FETCH_HEAD \
- && git submodule update --init --recursive --depth 1
+ && git submodule update --init --recursive --depth 1 \
+ && for p in /build/patches/ygopro-core/*.patch; do git apply "$p" || exit 1; done
 
 # 2. Build libocgcore.so via premake5 + make. Parallelism is bounded by
 #    the JOBS ARG (default 2) — ocgcore's field.cpp peaks at 2-4 GB RAM

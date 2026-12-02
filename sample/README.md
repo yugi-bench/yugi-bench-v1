@@ -1,7 +1,7 @@
 # Sample puzzle
 
 A small, self-contained puzzle used as the worked example inside every
-benchmark prompt. It is **not** part of the 217-puzzle benchmark — it exists
+benchmark prompt. It is **not** part of the 216-puzzle benchmark — it exists
 only so the prompt can show the action format without leaking from the
 evaluation set.
 

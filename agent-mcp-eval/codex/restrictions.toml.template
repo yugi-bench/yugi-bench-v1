@@ -1,11 +1,29 @@
 # yugi-bench Codex restrictions template.
 #
-# This file is the OPINIONATED LOCKDOWN PROFILE applied to every codex
-# session under `~/yugi-bench-runs/<puzzle>-<ts>-codex/`.  Every key here
-# is documented at the URLs below; check them before changing values.
+# This file is the OPINIONATED LOCKDOWN PROFILE.  prep-session.sh
+# substitutes two sentinels before writing it — `__WORKSPACE__/results`
+# → the shared results dir, and `__CODEX_MODEL__` → the $CODEX_MODEL env
+# var (required) — then writes the result to each puzzle's REAL per-workspace
+# config at `<runs-root>/codex/<puzzle_id>/.codex/config.toml` (NOT a shared
+# symlink — codex only auto-starts MCP servers defined in the config.toml it
+# actually loads), appending that puzzle's [mcp_servers.yugi-bench] block.
+# Every key here is documented at the URLs below; check them before changing.
 #
-#   - https://developers.openai.com/codex/config-reference
+#   - https://learn.chatgpt.com/docs/config-file/config-reference
+#     (developers.openai.com/codex/* now 308-redirects here)
 #   - https://github.com/openai/codex/blob/main/docs/config.md
+#
+# VERIFY THIS FILE AFTER ANY CODEX UPGRADE.  Unrecognised keys are dropped
+# SILENTLY -- no error, no warning for most of them -- so a lockdown can rot
+# into a no-op while still parsing cleanly.  The check is one command, and it
+# needs no auth:
+#
+#     CODEX_HOME=<workspace>/.codex codex doctor --all
+#
+# Read three lines of its output: `config.toml parse`, `overrides` (every key
+# set below should appear) and `enabled flags` (nothing capability-bearing
+# should). The 2026-08-10 audit found three keys here being ignored and a
+# sandbox silently downgraded; see the [features] and sandbox notes below.
 #
 # THE INTENT — codex CLI as a cheap API substitute.  We want the agent
 # to play yugi-bench puzzles via MCP exactly as it would over the API
@@ -26,40 +44,88 @@
 #   * `[memories] use_memories = false`    → enabling lets earlier
 #     puzzles' state leak into later puzzles' context.
 #
-# MERGED WITH dynamic per-puzzle blocks (mcp_servers, projects.<path>,
-# 25 per-tool approval entries) that the prep script appends below
-# this file's content at workspace-create time.
+# MCP-server entries deliberately ABSENT FROM THIS TEMPLATE — the per-puzzle
+# yugi-bench block varies by `--puzzle <id>` in its docker args, so
+# prep-session.sh APPENDS a [mcp_servers.yugi-bench] block to each workspace's
+# config.toml (after substituting the sentinels below).  It is NOT injected via
+# `codex exec -c` overrides: those parse fine but codex never completes the
+# stdio handshake ("connection closed: initialize response", 0 tool calls) —
+# that was the 2026-05-29 regression, reverted 2026-06-20.  See prep-session.sh
+# (the block builder) and exec-launcher.sh's header for the full rationale.
 
 # ─── Top-level scalars (must come BEFORE any [section] in TOML) ───
+# Model is PINNED explicitly via the __CODEX_MODEL__ sentinel (prep-session.sh
+# substitutes $CODEX_MODEL, a required env var).  Never rely on codex's
+# built-in default model: the AAAI-2027 sweep was silently corrupted when an
+# unpinned/hardcoded default ran underneath labels claiming other models
+# (gpt-5.5 ran under everything tagged 5.4/nano/mini).  exec-launcher.sh
+# re-asserts at run time that this line matches $CODEX_MODEL.
+model = "__CODEX_MODEL__"
 project_root_markers = []
 sandbox_mode = "workspace-write"
-default_permissions = "cwd-only"
+# `default_permissions` DELIBERATELY ABSENT (2026-08-10).  It used to be set to
+# a custom "cwd-only" profile here, and that silently defeated the sandbox: the
+# config reference states default_permissions cannot be combined with
+# sandbox_mode or [sandbox_workspace_write], and it won -- while its own
+# filesystem rule (`":project_roots"`) was an unrecognised path token that codex
+# dropped with a startup warning nobody was reading.  Net effect, measured on
+# 0.144.6: `sandbox: read-only`, with writable_roots below
+# never applied.  Removing it restores what this file always claimed:
+# `sandbox: workspace-write [workdir, <workspace>/results]`.
+# NOTE this was true for the gpt-5.5 sweeps too -- runs 1-3 all ran read-only.
 approval_policy = "never"
-model_reasoning_effort = "xhigh"
+# Reasoning effort is PINNED via the __CODEX_REASONING_EFFORT__ sentinel, on
+# the same footing as the model and for the same reason: it is part of the
+# system being measured, so a run that inherits it is a run whose identity is
+# unrecorded.  There is deliberately no default -- prep-session.sh requires
+# $CODEX_REASONING_EFFORT and exec-launcher.sh re-asserts it at run time.
+#
+# Validating the VALUE is our job too: codex accepts an unknown one without
+# complaint (a config reading `model_reasoning_effort = "bogus_effort"` starts
+# a session reporting `reasoning effort: bogus_effort`), so a typo would run at
+# whatever the server falls back to.  prep-session.sh checks the allowed set.
+model_reasoning_effort = "__CODEX_REASONING_EFFORT__"
 web_search = "disabled"
-# Auto-compaction defence in depth.  No documented hard-off switch
-# in codex 0.128 (open feature request: openai/codex#4106), so we
-# push both compaction triggers as far out as codex will accept:
+# Auto-compaction DISABLED.  Per the codex config reference, history
+# compaction is governed solely by `model_auto_compact_token_limit` (the
+# token threshold that triggers it) — independent of the context window.
+# Set to a sentinel far above any real session so compaction never fires:
+# the agent's context is never silently rewritten mid-solve (which would
+# confound the benchmark).
 #
-#   * `model_auto_compact_token_limit` is the explicit-token trigger.
-#     Setting to a sentinel that exceeds any plausible session size
-#     means the explicit trigger never fires.
+# `model_context_window` deliberately NOT pinned.  `codex debug models` reports
+# `context_window: 272000` for BOTH gpt-5.5 and gpt-5.6-luna with
+# `effective_context_window_percent: 95`, and that is the real ceiling on this
+# surface: the 1M window luna is documented with is API-only, not available
+# through the CLI (2026-08-13).  Pinning 1,050,000 was tried and
+# REVERTED -- note the trap it exposed, which is worth remembering: the client
+# accepts the larger value without complaint and reports
+# `context_window=1050000` in its own session trace, so the config and the
+# trace both agree on a number the backend cannot honour.
 #
-#   * `model_context_window` is the context-percentage trigger.
-#     Codex has a hard-coded GPT-5.5 catalog (272K / 400K / 1M depending
-#     on which catalog branch loads); per openai/codex#19409, the
-#     runtime EFFECTIVE window is ~258K (272K × 95%), which is below
-#     the catalog claim of 400K — values between 258K and 400K get
-#     silently clamped down on live sessions.  256K sits just below
-#     the effective floor so it survives intact, leaving the largest
-#     possible headroom Yu-Gi-Oh puzzles will plausibly use without
-#     hitting the runtime cliff.
+# So context exhaustion here is a 272k-harness property, not a model property.
+# That is a fact to report, not one to engineer around, and it also
+# means this surface sits ~3.9x below the claude sweep, which ran
+# claude-opus-4-8[1m] at a genuine 1M window.
 #
 # tool_output_token_limit intentionally NOT set — MCP get_state /
-# get_briefing responses are long and truncating them would hurt
-# agent reasoning more than compaction would.
+# get_briefing responses are long and truncating them would hurt agent
+# reasoning more than running out of context would.
 model_auto_compact_token_limit = 999999999
-model_context_window = 256000
+# Reasoning summaries ON.  `none` is the CLI default and is what every earlier
+# run recorded, including the gpt-5.5 sweeps, so this is a KNOWN, DELIBERATE
+# difference from them -- confirmed 2026-08-14, keep it.  Do not
+# "restore parity" by setting it back to none.
+#
+# It is the one debug setting that touches the measurement: summaries are
+# generated output, so they cost tokens and could shift behaviour.  That cost
+# is accepted because without it the traces carry a reasoning TOKEN COUNT and
+# no reasoning content at all -- which is exactly what let the 272k context cap
+# and the silent compactions sit unnoticed for weeks.
+#
+# State it in the writeup rather than hiding it: luna's traces carry reasoning
+# summaries, the gpt-5.5 traces do not.
+model_reasoning_summary = "__CODEX_REASONING_SUMMARY__"
 analytics.enabled = false
 feedback.enabled = false
 check_for_update_on_startup = false
@@ -75,30 +141,117 @@ exclude_slash_tmp = true
 exclude_tmpdir_env_var = true
 writable_roots = ["__WORKSPACE__/results"]
 
-# ─── Custom permissions profile referenced by `default_permissions` ───
-[permissions.cwd-only.filesystem]
-":project_roots" = { "." = "read" }
-glob_scan_max_depth = 1
-
-[permissions.cwd-only.network]
-enabled = false
-
-# ─── Disable every codex feature the agent doesn't need for puzzles ───
+# The [permissions.cwd-only.*] profile that used to sit here is GONE -- see the
+# default_permissions note above; it was downgrading the sandbox to read-only,
+# and its network rule was redundant with [sandbox_workspace_write]
+# network_access = false, which does work.
+#
+# ─── DENY BY DEFAULT: every feature off, MCP is the only surface ───
+# Codex has no wildcard or `features.default` key, so "disable everything"
+# has to be written out.  This block is GENERATED from the CLI's own registry
+# (`codex features list`) rather than hand-listed, because hand-listing is
+# what failed before: the 2026-08-10 audit found browser_use, computer_use,
+# code_mode_host, plugins, image_generation and remote_compaction_v2 all
+# running ENABLED, simply because they shipped after the block was written.
+# A blocklist silently rots every time upstream adds a capability; this is an
+# allowlist, and the allowlist is empty.
+#
+# Regenerate + verify after ANY codex upgrade:
+#     python3 agent-mcp-eval/codex/check-feature-lockdown.py --check
+#     python3 agent-mcp-eval/codex/check-feature-lockdown.py --generate
+#
+# 67 flags below = every live feature, PLUS every `removed`-stage flag that
+# is nonetheless still ENABLED.  'Removed but on' means the capability is
+# reachable: `collaboration_modes` is removed-stage and enabled, and on
+# 2026-08-12 a luna puzzle used it to `spawn_agent` a helper agent and hand
+# it the game state -- multi-agent play on a single-agent benchmark, on a
+# surface no other engine in the table had.  `deprecated` stays excluded:
+# setting one puts a deprecation error item into EVERY trace.  Old note
+# paths are gone, and setting them only risks deprecation warnings.  The
+# checker asserts that nothing capability-bearing survives regardless.
+#
+# Verified with the whole block applied: MCP server still starts (1 stdio, 0
+# disabled), sandbox workspace-write, approval never, reasoning xhigh.
 [features]
+apply_patch_streaming_events = false
 apps = false
-codex_hooks = false
+artifact = false
+auth_elicitation = false
+browser_use = false
+browser_use_external = false
+browser_use_full_cdp_access = false
+chronicle = false
+code_mode = false
+code_mode_host = false
+code_mode_only = false
+collaboration_modes = false
+computer_use = false
+concurrent_reasoning_summaries = false
+current_time_reminder = false
+default_mode_request_user_input = false
+deferred_executor = false
+enable_fanout = false
+enable_mcp_apps = false
+enable_request_compression = false
+exec_permission_approvals = false
 fast_mode = false
+goals = false
+guardian_approval = false
+hooks = false
+image_generation = false
+in_app_browser = false
+item_ids = false
+local_thread_store_compression = false
 memories = false
+mentions_v2 = false
 multi_agent = false
+multi_agent_v2 = false
+network_proxy = false
+non_prefixed_mcp_tool_names = false
 personality = false
+plugin_sharing = false
+plugins = false
 prevent_idle_sleep = false
+realtime_conversation = false
+# ENABLED, and the one deliberate exception to deny-by-default (2026-08-13).
+# Disabling it did not produce a clean "no compaction" measurement -- it
+# produced a BROKEN one: the model still fills the context, codex still POSTs
+# to responses/compact, that 404s, the turn fails, and the puzzle never
+# terminates.  15 luna puzzles sat in an unbounded retry loop on exactly that.
+#
+# So compaction is allowed, and the run gives the UPPER BOUND: what the model
+# can do when it is not held to a single context window.  The strict
+# no-compaction score is recovered AFTER THE FACT from the same results by
+# score-compaction-arms.py, which counts any compacted puzzle as a failure.
+# One sweep, both numbers, and the difference between them is itself the
+# measurement of how much the context limit costs this model.
+remote_compaction_v2 = true
+remote_plugin = false
+request_permissions_tool = false
+resize_all_images = false
+respect_system_proxy = false
+rollout_budget = false
+runtime_metrics = false
+secret_auth_storage = false
 shell_snapshot = false
 shell_tool = false
+shell_zsh_fork = false
 skill_mcp_dependency_install = false
-undo = false
+sqlite = false
+standalone_web_search = false
+steer = false
+terminal_resize_reflow = false
+terminal_visualization_instructions = false
+token_budget = false
+tool_call_mcp_elicitation = false
+tool_search_always_defer_mcp_tools = false
+tool_suggest = false
+tui_app_server = false
 unified_exec = false
+unified_exec_zsh_fork = false
+use_agent_identity = false
+workspace_dependencies = false
 
-# ─── Disable codex built-in tools (only MCP tools allowed) ───
 [tools]
 view_image = false
 web_search = false

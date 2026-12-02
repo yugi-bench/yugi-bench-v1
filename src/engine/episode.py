@@ -52,13 +52,15 @@ from .tools import (
     TOOLS,
     coerce_args,
 )
+from .trace_check import first_difference, normalise
 
 
 class ResumeError(Exception):
-    """Raised by Episode._resume when a JSONL trace can't be replayed.
+    """Raised by Episode._resume when a JSONL trace can't be replayed faithfully.
 
-    Caller (run_inference) catches this and falls back to a fresh run
-    by unlinking the JSONL and calling Episode without resume_from.
+    The runner (api-eval/runner.py) catches it, keeps the trace under a
+    ``.resume-failed-<time>.jsonl`` name, and runs the puzzle afresh with
+    that name in ``prior_attempts``, so the new trace records the attempt.
     """
 
 
@@ -81,6 +83,10 @@ class Episode:
     # starting fresh.  Used to resume runs killed by API credit
     # exhaustion etc.  See _resume() for the replay protocol.
     resume_from: Path | None = None
+    # Earlier traces of this puzzle that could not be resumed and were kept
+    # aside (file names); each is logged after the start record, so a
+    # reader of the new trace sees that an attempt preceded it.
+    prior_attempts: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         self.harness = Harness(self.engine)
@@ -99,10 +105,14 @@ class Episode:
         #   ALWAYS available — they reflect EVOLVING state that's not
         #   already in the system prompt, so they're useful for grounding
         #   the model regardless of forage.
-        # - `inspect_card` + `get_glossary` (forage-only inspection):
-        #   only available with --forage.  In default mode the card
-        #   glossary + engine notation are already in the system prompt,
-        #   so these would just be a copy/paste lookup of static info.
+        # - `get_glossary` is always available too (it is in
+        #   ALWAYS_AVAILABLE_INSPECTION, tools.py).
+        # - `inspect_card` (forage-only inspection): only available with
+        #   --forage.  In default mode the card glossary is already in the
+        #   system prompt, so it would just be a lookup of static info.
+        # `get_state` takes a perspective argument and renders either
+        # player's view; in default mode the system prompt has already
+        # revealed the hidden cards of the puzzle's start.
         if not self.tools:
             from .tools import (
                 ALWAYS_AVAILABLE_INSPECTION,
@@ -435,6 +445,8 @@ class Episode:
         self._log(
             {"type": "start", "events": step.events, "pending": _pending_summary(step.pending)}
         )
+        for kept in self.prior_attempts:
+            self._log({"type": "prior_attempt", "kept_as": kept})
         return step
 
     def _resume(self, jsonl_path: Path) -> StepResult:
@@ -448,9 +460,11 @@ class Episode:
 
         ocgcore is deterministic given the same inputs, so the replay
         lands at the same internal state the original run was at when
-        it died — provided the JSONL is well-formed.  If anything
-        diverges (replay exception, engine state mismatch), we raise
-        ``ResumeError`` so the caller can fall back to a fresh run.
+        it died.  The replay is checked as it goes: every recorded
+        state_snapshot must match the replayed state and every executed
+        call must fail or succeed as it did, so a resume never continues
+        from a state the original run did not reach.  Any divergence,
+        or a malformed trace, raises ``ResumeError``.
         """
         records: list[dict[str, Any]] = []
         with jsonl_path.open() as f:
@@ -501,14 +515,17 @@ class Episode:
                 # state_snapshot, auto_chain_decline — keep looking.
             model_turn_id_map[i] = ids
 
-        # Walk the rest of the records in order.  Engine-affecting
-        # records (model_turn tool_calls + auto_chain_decline) get
-        # dispatched against the harness; conversation records
-        # (observation, model_turn, tool_result) get appended to
-        # _messages so the next provider.respond() sees the full
-        # history.
+        # Walk the rest of the records in order, re-executing exactly what the live loop executed, where it executed
+        # it: each dispatched call at its tool_result record (a result marked skipped_after_batch_error was never
+        # executed), each automatic chain decline and recovery advance at its own record. The conversation records
+        # (observation, model_turn, tool_result) rebuild _messages so the next provider.respond() sees the full
+        # history. After each state_snapshot the replayed state must match the recorded one, and each executed call
+        # must fail or succeed as it did: anything else raises ResumeError rather than continuing from a state the
+        # original run never reached.
         replayed_calls = 0
         replayed_auto_declines = 0
+        replayed_recoveries = 0
+        snapshots_checked = 0
         synthetic_id_counter = 0
         for i, rec in enumerate(records[1:], start=1):
             t = rec.get("type")
@@ -520,7 +537,8 @@ class Episode:
             elif t == "model_turn":
                 # Build the assistant message's tool_calls list with
                 # ids guaranteed and matching the upcoming tool_result
-                # records.
+                # records.  Nothing is executed here: the live loop
+                # dispatched each call when it logged its result.
                 ids_from_results = model_turn_id_map.get(i, [])
                 tcs_out: list[dict[str, Any]] = []
                 for idx, tc in enumerate(rec.get("tool_calls") or []):
@@ -550,32 +568,6 @@ class Episode:
                         rec["usage"],
                         rec.get("elapsed_seconds", 0.0) or 0.0,
                     )
-                # Replay each tool call against the harness.  Inspection
-                # tools are no-op for engine state; restart re-inits;
-                # response tools mutate via the harness method map.
-                for tc in tcs_out:
-                    name = tc["name"]
-                    args = tc.get("arguments") or {}
-                    self._tool_calls_used += 1
-                    try:
-                        if name == "restart":
-                            self.engine.destroy()
-                            self.harness = Harness(self.engine)
-                            self.harness.start(self.lua_setup)
-                        elif name in TOOL_TO_HARNESS_METHOD:
-                            method = getattr(
-                                self.harness,
-                                TOOL_TO_HARNESS_METHOD[name],
-                            )
-                            method(**coerce_args(name, args))
-                        # else: inspection tool — no engine effect.
-                        replayed_calls += 1
-                    except Exception:  # noqa: BLE001
-                        # Don't abort here — the original run may have
-                        # produced an InvalidResponseError on this exact
-                        # call.  As long as the next state_snapshot in
-                        # the JSONL matches the engine, we're fine.
-                        pass
             elif t == "tool_result":
                 # tool_use_id is preserved by the runner's _log call;
                 # the assistant tool_call ids were back-filled from
@@ -588,16 +580,57 @@ class Episode:
                         "is_error": rec.get("is_error", False),
                     }
                 )
+                if rec.get("skipped_after_batch_error"):
+                    continue
+                call = ToolCall(
+                    id=rec.get("tool_use_id") or "",
+                    name=rec.get("name") or "",
+                    arguments=rec.get("arguments") or {},
+                )
+                self._tool_calls_used += 1
+                result = self._dispatch(call)
+                replayed_calls += 1
+                if bool(result.get("is_error", False)) != bool(rec.get("is_error", False)):
+                    raise ResumeError(
+                        f"record {i}: {call.name} "
+                        f"{'failed' if result.get('is_error') else 'succeeded'} on replay but "
+                        f"{'failed' if rec.get('is_error') else 'succeeded'} in the trace"
+                    )
             elif t == "auto_chain_decline":
                 try:
                     self.harness.respond_select_chain(index=None)
-                    replayed_auto_declines += 1
-                except Exception:  # noqa: BLE001
-                    pass
-            # state_snapshot, provider_error, restart_acknowledged,
-            # outcome — informational; no replay needed.  An outcome
-            # record at the end means the run actually finished and
-            # _shouldn't_ have been queued for resume; treat as fatal.
+                except Exception as e:  # noqa: BLE001
+                    raise ResumeError(f"record {i}: the automatic chain decline failed: {e}") from e
+                replayed_auto_declines += 1
+            elif t == "harness_recovery_advance":
+                try:
+                    self.harness.advance()
+                except Exception as e:  # noqa: BLE001
+                    raise ResumeError(f"record {i}: the recovery advance failed: {e}") from e
+                replayed_recoveries += 1
+            elif t == "state_snapshot" and isinstance(rec.get("state"), dict):
+                if not self.engine.duel:
+                    raise ResumeError(
+                        f"record {i}: the trace has a state here, the replay has no duel"
+                    )
+                live = build_state(
+                    self.harness,
+                    self.engine.card_db,
+                    perspective=self.perspective,
+                    include_decision=True,
+                )
+                diff = first_difference(normalise(live), normalise(rec["state"]))
+                if diff:
+                    raise ResumeError(
+                        f"record {i}: the replayed state differs from the trace at {diff}"
+                    )
+                snapshots_checked += 1
+            # auto_chain_decline_error, harness_recovery_advance_error,
+            # provider_error, resume and earlier prior_attempt records
+            # are informational: the live loop changed nothing there.
+            # An outcome record at the end means the run actually
+            # finished and _shouldn't_ have been queued for resume;
+            # treat as fatal.
             elif t == "outcome":
                 raise ResumeError(
                     "JSONL already has a terminal outcome record — "
@@ -621,6 +654,8 @@ class Episode:
                 "messages": len(self._messages),
                 "replayed_calls": replayed_calls,
                 "replayed_auto_declines": replayed_auto_declines,
+                "replayed_recoveries": replayed_recoveries,
+                "snapshots_checked": snapshots_checked,
                 "skip_first_obs": self._resume_skip_first_obs,
             }
         )

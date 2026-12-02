@@ -15,11 +15,11 @@ which sections to include based on the mode + flags.
 Section order:
 1. Puzzle preamble (preamble.PUZZLE_PREAMBLE)
 2. Rules reference (carved from instance['prompt'] prefix)
-3. Game state (omniscient for bulk + forage; visible-only for
-   interactive no-forage)
-4. Card glossary (full for bulk + forage; seen-only for interactive
-   no-forage — but for the initial system prompt, "seen" = whatever's
-   visible at puzzle start, so a small starter set)
+3. Game state: omniscient (every hidden card named) in bulk mode and in
+   interactive mode without ``--forage``; absent with ``--forage``, where
+   the model reads the state through the inspection tools
+4. Card glossary: every card of the puzzle in bulk mode and in
+   interactive mode without ``--forage``; absent with ``--forage``
 5. Action grammar (mode-specific: bulk vs interactive)
 6. Solution walkthrough (only if show_solution=True; this is a
    ceiling-test mode that gives the model the answer)

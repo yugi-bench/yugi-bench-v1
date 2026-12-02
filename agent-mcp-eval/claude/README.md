@@ -7,8 +7,11 @@ codex variant.
 ## Files in this directory
 
 - **`prep-session.sh`** — generates one isolated workspace under
-  `~/yugi-bench-runs/<id>-<ts>/`. Invoked by the top-level
-  `./agent-mcp-eval/claude/prep-batch.sh`.
+  `~/yugi-bench-runs/claude/<puzzle_id>/` (stable hierarchical path;
+  no timestamp; idempotent skip unless `--overwrite`). Per-puzzle
+  results land separately under
+  `~/yugi-bench-results/claude/<puzzle_id>.jsonl`. Invoked by the
+  top-level `./agent-mcp-eval/claude/prep-batch.sh`.
 - **`exec-launcher.sh`** — copied into each workspace as
   `run-claude-exec.sh`. Auto-driven equivalent of the manual flow:
   `claude --strict-mcp-config --mcp-config ./.mcp.json --print "start"`.
@@ -17,15 +20,26 @@ codex variant.
 ## Workspace layout
 
 ```
-~/yugi-bench-runs/<id>-<ts>/
+~/yugi-bench-runs/claude/<puzzle_id>/        (workspace — scratch)
 ├── CLAUDE.md                       (Claude Code auto-discovers from cwd)
-├── .mcp.json                       (MCP server pinned to this puzzle)
-├── .claude/
-│   └── settings.json               (project-local lockdown overrides)
+├── .mcp.json                       (MCP server pinned to this puzzle;
+│                                    atomic write-rename)
+├── .claude                         (SYMLINK → ../../.claude shared dir)
 ├── metadata.json                   (puzzle_id, image, flags, agent="claude")
-├── results/                        (bind-mounted into container)
-│   └── <puzzle_id>.jsonl
 └── run-claude-exec.sh              (auto-driven launcher; see caveats)
+
+~/yugi-bench-runs/claude/.claude/            (shared agent-config dir)
+└── settings.json                   (the lockdown profile; ONE source
+                                     of truth across all workspaces;
+                                     atomic write-rename so concurrent
+                                     preps can't see partial state)
+
+~/yugi-bench-results/claude/<puzzle_id>.jsonl (durable canonical log;
+                                     bind-mounted into the MCP container
+                                     as /work/results/<puzzle_id>.jsonl;
+                                     multiple concurrent puzzle containers
+                                     write distinct filenames into the
+                                     same dir — no conflict)
 ```
 
 ## Two equivalent flows
@@ -33,7 +47,7 @@ codex variant.
 **Manual paste flow:**
 
 ```bash
-cd ~/yugi-bench-runs/<id>-<ts>/
+cd ~/yugi-bench-runs/claude/<puzzle_id>/
 claude --strict-mcp-config --mcp-config ./.mcp.json
 # type: start
 # (close session when _outcome lands)
@@ -42,7 +56,7 @@ claude --strict-mcp-config --mcp-config ./.mcp.json
 **Auto-driven flow (single workspace):**
 
 ```bash
-bash ~/yugi-bench-runs/<id>-<ts>/run-claude-exec.sh
+bash ~/yugi-bench-runs/claude/<puzzle_id>/run-claude-exec.sh
 ```
 
 **Auto-driven flow (whole queue):**

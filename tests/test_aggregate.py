@@ -408,3 +408,33 @@ def test_derive_exhausted_when_tool_budget_reached(tmp_path: Path):
     md = {"p_e": {"source": "Duel Links", "complexity": "1/10"}}
     outcomes = agg.collect_outcomes([run], md)
     assert outcomes[0].status == "exhausted"
+
+
+def test_operational_log_excluded_from_puzzle_count(tmp_path: Path):
+    """openrouter-calls.jsonl is an operational log written alongside
+    puzzle traces (by src/providers/openrouter.py). Must not inflate
+    the puzzle denominator."""
+    run = tmp_path / "runs" / "sweep"
+    run.mkdir(parents=True)
+    # One real puzzle
+    _write_jsonl(
+        run / "p_a.jsonl",
+        [
+            {"type": "config", "perspective": 0, "max_tool_calls": 500},
+            _model_turn(5, 100, 50),
+            _tool_result([{"msg_type": 5, "msg_name": "MSG_WIN", "winner": 0}]),
+        ],
+    )
+    # Operational log — the shape doesn't matter, just the name
+    (run / "openrouter-calls.jsonl").write_text(
+        '{"type":"openrouter_call","ts":"2026-08-03T00:00:00Z","finish_reason":"tool_calls"}\n'
+    )
+    md = {"p_a": {"source": "Duel Links", "complexity": "1/10"}}
+    outcomes = agg.collect_outcomes([run], md)
+    # Only p_a, not openrouter-calls
+    assert len(outcomes) == 1
+    assert outcomes[0].instance_id == "p_a"
+    # Denominator sanity: n_puzzles is 1, not 2
+    h = agg.headline_counts(outcomes)
+    assert h["n_puzzles"] == 1
+    assert h["win_rate"] == 1.0

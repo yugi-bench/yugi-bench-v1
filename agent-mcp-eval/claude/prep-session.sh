@@ -34,6 +34,9 @@
 #                               original API-driven sweep config)
 #   --image TAG                 container image tag           (default yugi-bench-env:latest)
 #   --runs-root DIR             where to put workspaces       (default ~/yugi-bench-runs)
+#   --results-root DIR          where per-puzzle JSONL lands  (default ~/yugi-bench-results)
+#   --overwrite                 force regenerate even if workspace exists
+#                               (default: idempotent — skip if run-claude-exec.sh present)
 #   --memory SIZE               container memory cap          (default 1g)
 #   --cpus N                    container CPU cap             (default 1.0)
 #   --docker BIN                container runtime             (default $DOCKER env or 'docker')
@@ -51,6 +54,8 @@ MAX_TOOL_CALLS=500
 AUTO_OPPONENT=1
 IMAGE_TAG="yugi-bench-env:latest"
 RUNS_ROOT="${YUGI_RUNS_ROOT:-$HOME/yugi-bench-runs}"
+RESULTS_ROOT="${YUGI_RESULTS_ROOT:-$HOME/yugi-bench-results}"
+OVERWRITE="${OVERWRITE:-0}"
 MEMORY="1g"
 CPUS="1.0"
 DOCKER_BIN="${DOCKER:-docker}"
@@ -62,6 +67,8 @@ while [ $# -gt 0 ]; do
         --auto-opponent)    AUTO_OPPONENT=1; shift ;;
         --image)            IMAGE_TAG="$2"; shift 2 ;;
         --runs-root)        RUNS_ROOT="$2"; shift 2 ;;
+        --results-root)     RESULTS_ROOT="$2"; shift 2 ;;
+        --overwrite)        OVERWRITE=1; shift ;;
         --memory)           MEMORY="$2"; shift 2 ;;
         --cpus)             CPUS="$2"; shift 2 ;;
         --docker)           DOCKER_BIN="$2"; shift 2 ;;
@@ -72,7 +79,9 @@ done
 # Resolve repo root (this script lives at agent-mcp-eval/claude/prep-session.sh)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# The built dataset (setup.sh) if present, else the shipped selection: validating the id needs only the ids.
 DATASET="$REPO_ROOT/data/yugioh_bench.jsonl"
+[ -f "$DATASET" ] || DATASET="$REPO_ROOT/data/selection/yugioh_bench.jsonl"
 EXEC_LAUNCHER="$SCRIPT_DIR/exec-launcher.sh"
 
 # --- Validate puzzle id is in the dataset ---
@@ -104,36 +113,107 @@ EOF
     exit 1
 fi
 
-# --- Prepare workspace ---
-TS="$(date +%Y-%m-%dT%H-%M-%S)"
-WORKSPACE="$RUNS_ROOT/${PUZZLE_ID}-${TS}"
-mkdir -p "$WORKSPACE/results" "$WORKSPACE/.claude"
+# --- CLAUDE_MODEL + CLAUDE_EFFORT required (no defaults; 2026-08-11) ---
+# Both are part of the system under measurement.  The claude sweep was corrupted
+# once already by an unpinned model (2026-06-16: the harness rode the account
+# default, which silently moved opus-4-7 -> opus-4-8 mid-sweep), and effort is
+# the same class of hazard.  Require them loudly instead of baking a default
+# into the launcher.
+CLAUDE_EFFORTS="low medium high xhigh max"
+if [ -z "${CLAUDE_MODEL:-}" ]; then
+    echo "[prep] ERROR: missing required arg — CLAUDE_MODEL env var is not set." >&2
+    echo "[prep]        It pins --model in the launcher + metadata.json." >&2
+    echo "[prep]        The [1m] suffix is load-bearing: bare claude-opus-4-8 is" >&2
+    echo "[prep]        the 200k variant, which moves the prompt_too_large frontier." >&2
+    echo "[prep]        e.g. CLAUDE_MODEL='claude-opus-4-8[1m]'" >&2
+    exit 1
+fi
+if [ -z "${CLAUDE_EFFORT:-}" ]; then
+    echo "[prep] ERROR: missing required arg — CLAUDE_EFFORT env var is not set." >&2
+    echo "[prep]        It pins effortLevel in settings.json and --effort at launch." >&2
+    echo "[prep]        One of: $CLAUDE_EFFORTS" >&2
+    echo "[prep]        e.g. CLAUDE_EFFORT=xhigh" >&2
+    exit 1
+fi
+case " $CLAUDE_EFFORTS " in
+    *" $CLAUDE_EFFORT "*) ;;
+    *)
+        echo "[prep] ERROR: CLAUDE_EFFORT='$CLAUDE_EFFORT' is not a known effort." >&2
+        echo "[prep]        One of: $CLAUDE_EFFORTS" >&2
+        exit 1 ;;
+esac
 
-# --- Write .mcp.json + .claude/settings.json (per-session config) ---
+# --- Prepare workspace ---
+# Stable hierarchical path (no timestamp). Re-prep is idempotent: skips
+# unless --overwrite is passed. Results land separately under
+# $RESULTS_ROOT/claude/ so workspaces stay scratch and the durable
+# record is independent of workspace lifetime.
+WORKSPACE="$RUNS_ROOT/claude/${PUZZLE_ID}"
+RESULTS_DIR="$RESULTS_ROOT/claude"
+SHARED_CFG="$RUNS_ROOT/claude/.claude"
+mkdir -p "$WORKSPACE" "$RESULTS_DIR" "$SHARED_CFG"
+
+# --- Idempotency guard ---
+if [ -f "$WORKSPACE/run-claude-exec.sh" ] && [ "$OVERWRITE" != "1" ]; then
+    echo "[prep] $WORKSPACE"
+    echo "  skip (already prepared); pass --overwrite (or env OVERWRITE=1) to regenerate"
+    exit 0
+fi
+
+# Per-workspace .claude is a symlink into the shared SHARED_CFG dir.
+# Claude Code looks up settings.json via project-dir lookup; the
+# symlink keeps the cwd-relative path stable while the actual file
+# lives once in the shared dir (written atomically below, so changes
+# to the lockdown propagate via a single re-write).
+rm -rf "$WORKSPACE/.claude"
+ln -sfn "$SHARED_CFG" "$WORKSPACE/.claude"
+
+# --- Write .mcp.json (per-workspace, dynamic) + shared .claude/settings.json ---
 # Note: we use python3 to emit valid JSON rather than bash heredoc string
 # splicing — quoting is hard to get right by hand and the failure mode
 # is "Claude Code silently ignores the config".
 python3 - "$WORKSPACE" "$DOCKER_BIN" "$IMAGE_TAG" "$PUZZLE_ID" \
-        "$MAX_TOOL_CALLS" "$AUTO_OPPONENT" "$MEMORY" "$CPUS" <<'PYEOF'
+        "$MAX_TOOL_CALLS" "$AUTO_OPPONENT" "$MEMORY" "$CPUS" \
+        "$RESULTS_DIR" "$SHARED_CFG" <<'PYEOF'
 import json
 import os
 import sys
 from pathlib import Path
 
 (workspace, docker_bin, image_tag, puzzle_id,
- max_tool_calls, auto_opp, memory, cpus) = sys.argv[1:]
+ max_tool_calls, auto_opp, memory, cpus,
+ results_dir, shared_cfg) = sys.argv[1:]
 
 docker_args = ["run", "-i", "--rm", "--network", "none"]
 # Rootless podman maps container uid 1000 to a host subuid by default,
-# making the bind-mounted results dir unwritable. --userns=keep-id maps
-# the host caller uid identically. Docker Desktop on macOS handles uid
-# mapping its own way and doesn't need this flag.
+# making the bind-mounted results dir unwritable.  We therefore remap -- but
+# NOT with a bare `--userns=keep-id`.
+#
+# keep-id maps the host caller to the SAME uid inside the container, so it only
+# lines up with the image's `USER ygo` (uid 1000, set in the Dockerfile since
+# the initial release) when the host user HAPPENS to be uid 1000.  That is true
+# on the sandbox VM and false on the Mac, where `orion` is uid 501 -- and there
+# podman refuses the container outright:
+#
+#   Error: preparing container ... for attach: container uses ID mappings
+#   ([]specs.LinuxIDMapping{ContainerID:0x1f5, HostID:0x0, Size:0x1}),
+#   but doesn't map UID 1000
+#
+# which surfaces as MCP startup failure, dynamic_tool_count=0, an agent with no
+# game tools, and a puzzle that ends agent_disconnected at ZERO tool calls.
+# Pinning the target uid makes the mapping explicit and host-independent:
+# the host caller becomes uid 1000 (= ygo) inside, so the image's user exists
+# AND bind-mounted results stay owned by the host caller.
+# Docker Desktop on macOS handles uid mapping its own way and needs no flag.
 if "podman" in os.path.basename(docker_bin):
-    docker_args.append("--userns=keep-id")
+    docker_args.append("--userns=keep-id:uid=1000,gid=1000")
 docker_args += [
     "--memory", memory,
     "--cpus", cpus,
-    "-v", f"{workspace}/results:/work/results",
+    # Results land in the shared results dir; multiple concurrent
+    # puzzle containers all bind the SAME dir but write distinct
+    # <puzzle_id>.jsonl filenames — no per-puzzle conflict.
+    "-v", f"{results_dir}:/work/results",
     image_tag,
     "--puzzle", puzzle_id,
     "--max-tool-calls", str(max_tool_calls),
@@ -149,9 +229,14 @@ mcp_config = {
         }
     }
 }
-Path(f"{workspace}/.mcp.json").write_text(
-    json.dumps(mcp_config, indent=2) + "\n"
-)
+# Atomic write — multiple concurrent preps for different puzzles
+# write different .mcp.json files (in different workspace dirs) so
+# there's no cross-contention, but use tmp+rename anyway for
+# crash-safety against signal kills mid-write.
+mcp_out = Path(f"{workspace}/.mcp.json")
+mcp_tmp = mcp_out.with_name(f".mcp.json.tmp.{os.getpid()}")
+mcp_tmp.write_text(json.dumps(mcp_config, indent=2) + "\n")
+mcp_tmp.replace(mcp_out)
 
 # --- Write .claude/settings.json — Claude-side parity with the codex
 # restrictions.toml.template lockdown.  Verified against the docs at
@@ -176,8 +261,11 @@ Path(f"{workspace}/.mcp.json").write_text(
 #     "read-only Bash + cwd reads" carve-out where possible.  The
 #     carve-out is built-in and unconfigurable; the deny block is
 #     defence-in-depth, not a complete seal.
-#   - effortLevel = "xhigh" — max reasoning depth (parity with codex's
-#     model_reasoning_effort = "xhigh"; "max" is NOT documented).
+#   - effortLevel = $CLAUDE_EFFORT — REQUIRED, no default
+#     (2026-08-11), parity with codex's model_reasoning_effort.  `claude
+#     --help` documents low|medium|high|xhigh|max, so "max" IS available
+#     (an older note here said otherwise).  exec-launcher.sh passes
+#     --effort explicitly and asserts it matches this file.
 #   - autoMemoryEnabled = false — no CWD-keyed memory injection.
 #   - disableAllHooks = true — user-side PreToolUse/PostToolUse hooks
 #     don't fire (parity with codex's [features].codex_hooks = false).
@@ -213,7 +301,7 @@ Path(f"{workspace}/.mcp.json").write_text(
 #     with codex model_auto_compact_token_limit + model_context_window.
 settings = {
     "autoMemoryEnabled": False,
-    "effortLevel": "xhigh",
+    "effortLevel": os.environ["CLAUDE_EFFORT"],
     "disableAllHooks": True,
     "enableAllProjectMcpServers": False,
     "includeCoAuthoredBy": False,
@@ -309,9 +397,15 @@ oauth = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
 if oauth:
     settings["env"]["CLAUDE_CODE_OAUTH_TOKEN"] = oauth
 
-Path(f"{workspace}/.claude/settings.json").write_text(
-    json.dumps(settings, indent=2) + "\n"
-)
+# settings.json lives in the SHARED dir and is rewritten on every prep
+# (atomic via tmp+rename so concurrent preps can't see a partial state).
+# The per-workspace .claude symlink (created earlier) means cwd-relative
+# settings discovery still finds it. Single source of truth: edit
+# prep-session.sh, re-run prep on one workspace, all workspaces pick up.
+settings_out = Path(f"{shared_cfg}/settings.json")
+settings_tmp = settings_out.with_name(f".settings.json.tmp.{os.getpid()}")
+settings_tmp.write_text(json.dumps(settings, indent=2) + "\n")
+settings_tmp.replace(settings_out)
 
 # Auth-detection note — print to stdout so the prep script's output makes
 # the auth path obvious, same pattern as the codex prep.
@@ -329,10 +423,11 @@ else:
 PYEOF
 
 # --- Write metadata ---
+TS_PREP="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 cat > "$WORKSPACE/metadata.json" <<EOF
 {
   "puzzle_id": "$PUZZLE_ID",
-  "started_at": "$TS",
+  "started_at": "$TS_PREP",
   "agent": "claude",
   "max_tool_calls": $MAX_TOOL_CALLS,
   "auto_opponent": $([ "$AUTO_OPPONENT" -eq 1 ] && echo true || echo false),
@@ -403,7 +498,8 @@ Next (automated, best-effort):
 After the agent reaches game_over (or you decide to stop):
   - Close the Claude Code session (Ctrl-C, /exit, or Ctrl-D twice).
   - The container exits cleanly.
-  - results/${PUZZLE_ID}.jsonl is the per-puzzle log.
+  - $RESULTS_DIR/${PUZZLE_ID}.jsonl is the per-puzzle log
+    (separate from this workspace; workspace is scratch).
 
 Aggregate after all sessions:
   $REPO_ROOT/agent-mcp-eval/aggregate-results.py

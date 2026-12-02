@@ -335,7 +335,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--puzzles",
         default=None,
         help="Comma-separated puzzle_id list. "
-        "Default = the full 217-puzzle dataset "
+        "Default = the full 216-puzzle dataset "
         "(intersected with solutions/ in --mode replay).",
     )
     p.add_argument("--limit", type=int, default=0, help="Cap the puzzle count (0 = no cap).")

@@ -15,9 +15,9 @@ Writes one JSONL log per instance under
 model turn, tool call, and outcome.  A summary JSON of
 win/loss/timeout/crash counts is written at the end.
 
-Only the Anthropic tool-use provider ships in-repo today; OpenAI and
-vLLM tool-use providers can be added alongside ``AnthropicToolProvider``
-in ``runner.py`` without changes elsewhere.
+The providers are anthropic, openai, vllm, deepseek, openrouter and
+claude-cli (``build_provider``); another is a new file in
+``src/providers`` and a name here.
 """
 
 from __future__ import annotations
@@ -51,11 +51,19 @@ from providers import (
     ClaudeCLIToolProvider,
     DeepSeekToolProvider,
     OpenAIToolProvider,
+    OpenRouterToolProvider,
     ToolCallingProvider,
     VLLMToolProvider,
 )
 
-REPO_ROOT = Path(__file__).resolve().parent
+# runner.py lives at <repo>/api-eval/runner.py, so the repo root is
+# two parents up — matches the sys.path bootstrap `_REPO_ROOT` above
+# and the on-disk layout the docstring's `results/<run_name>/…` line
+# assumes.  Using just `.parent` here silently pointed the default
+# dataset + results paths inside api-eval/, so any invocation without
+# an explicit `--dataset` / `--results-root` failed with a missing-file
+# error on the very first read.
+REPO_ROOT = Path(__file__).resolve().parent.parent
 # Prefer the enriched dataset (lean release + locally-reconstituted
 # card_details + prompt; produced by src/dataset/enrich.py at install
 # time).  Fall back to the lean release if the enriched copy is
@@ -149,6 +157,86 @@ def _jsonl_has_outcome(p: Path) -> bool:
     except Exception:  # noqa: BLE001
         pass
     return False
+
+
+def _acquire_sweep_lock(out_dir: Path, force: bool = False):
+    """Refuse to start a second runner against a live sweep directory.
+
+    Two runners over one results dir do not corrupt each other's finished
+    puzzles — the pre-flight skips anything with a terminal outcome — but
+    they happily run the SAME in-flight puzzle twice, each unaware of the
+    other's partial JSONL, and the second one's replay-resume can land on
+    a trace the first is still appending to.  On a metered or
+    allowance-capped provider that is paid twice for one measurement; the
+    sibling lifted-HDDL harness lost $1.85 and 271 duplicate billed cells
+    to exactly this before it grew per-launch run ids.
+
+    A multi-day sweep makes the window wide: the daily resume is a fresh
+    launch, and anything that can launch it (an operator, a scheduled
+    job, a heartbeat holding the task) can launch it twice.
+
+    Returns an open lock file handle to hold for the process lifetime, or
+    None if another live runner owns the directory.  A lock whose PID is
+    gone is stale and taken over silently — the common case after a
+    kill -9 or a reboot mid-sweep.
+    """
+    import os
+
+    lock_path = out_dir / ".sweep.lock"
+    if lock_path.exists() and not force:
+        try:
+            held = json.loads(lock_path.read_text())
+        except Exception:  # noqa: BLE001
+            held = {}
+        pid, host = held.get("pid"), held.get("host")
+        alive = False
+        if isinstance(pid, int) and host == os.uname().nodename:
+            try:
+                os.kill(pid, 0)  # signal 0 = liveness probe, no signal sent
+                alive = True
+            except ProcessLookupError:
+                alive = False
+            except PermissionError:
+                # The process exists; it just belongs to another user.
+                # Treating that as dead is the dangerous direction.
+                alive = True
+            except Exception:  # noqa: BLE001
+                alive = False
+        if alive:
+            print(
+                f"REFUSING TO START: {lock_path} is held by a live runner "
+                f"(pid {pid} on {host}, started {held.get('started_at')}).\n"
+                f"  Two runners over one results dir re-run the same in-flight "
+                f"puzzles and pay twice for one measurement.\n"
+                f"  Attach to that run, or pass --force-unlock if you are certain "
+                f"the holder is gone.",
+                file=sys.stderr,
+            )
+            return None
+        if host and host != os.uname().nodename:
+            # Cannot probe a PID on another machine; say so rather than
+            # silently assume it died.
+            print(
+                f"WARNING: {lock_path} was taken on host {host!r}, not this one "
+                f"({os.uname().nodename!r}); liveness is unverifiable from here. "
+                f"Taking it over — confirm no runner is live there.",
+                file=sys.stderr,
+            )
+        print(f"[lock] taking over stale lock (pid {pid} not alive)", file=sys.stderr)
+
+    fh = lock_path.open("w")
+    json.dump(
+        {
+            "pid": os.getpid(),
+            "host": os.uname().nodename,
+            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "argv": sys.argv[1:],
+        },
+        fh,
+        indent=1,
+    )
+    fh.flush()
+    return fh
 
 
 def _parse_bulk_partial(log_path: Path) -> dict | None:
@@ -269,12 +357,23 @@ def build_provider(name: str, model: str, **kwargs) -> ToolCallingProvider:
                        ``http://localhost:8000/v1`` and api_key to ``"vllm"``.
                        Requires the vLLM server to be launched with
                        ``--enable-auto-tool-choice --tool-call-parser <...>``.
+                       Both take ``--effort`` verbatim as reasoning_effort,
+                       ``--max-tokens 0`` for window-bound output, ``--stream``,
+                       ``--context-limit``, ``--seed``, ``--top-p``,
+                       ``--extra-body`` and ``--no-reasoning-roundtrip``.
       - ``deepseek``   DeepSeek V4 Pro / V4 Flash via the OpenAI-compatible
                        endpoint at https://api.deepseek.com.  Reads
                        DEEPSEEK_API_KEY.  Defaults to ``deepseek-v4-pro``
                        with thinking mode (reasoning_effort=high) on.
                        Round-trips reasoning_content via provider_data
                        to satisfy DeepSeek's tool-call requirement.
+      - ``openrouter`` Any model in OpenRouter's catalogue via the
+                       OpenAI-compatible endpoint at https://openrouter.ai/api/v1.
+                       Reads OPENROUTER_API_KEY (or ~/.config/openrouter/api_key).
+                       Owns an account-wide daily free-tier counter, per-minute
+                       pacing, per-call model-identity check, and a per-call
+                       provenance log (endpoint served, native token counts,
+                       latency, cost).  See ``--or-*`` flags for the knobs.
       - ``claude-cli`` Shells out to the local ``claude`` CLI binary;
                        authenticates via the Max-subscription OAuth credential.
                        Built-in Claude Code tools are disabled and the system
@@ -289,6 +388,8 @@ def build_provider(name: str, model: str, **kwargs) -> ToolCallingProvider:
         return VLLMToolProvider(model=model, **kwargs)
     if name == "deepseek":
         return DeepSeekToolProvider(model=model, **kwargs)
+    if name in ("openrouter", "or"):
+        return OpenRouterToolProvider(model=model, **kwargs)
     if name in ("claude-cli", "claude_cli"):
         # claude-cli does not accept api_key / base_url — it picks up
         # OAuth from the local credential file.  Strip those if passed.
@@ -296,7 +397,7 @@ def build_provider(name: str, model: str, **kwargs) -> ToolCallingProvider:
         return ClaudeCLIToolProvider(model=model, **kwargs)
     raise ValueError(
         f"unknown interactive-mode tool provider {name!r}. "
-        f"Known: anthropic, openai, vllm, deepseek, claude-cli."
+        f"Known: anthropic, openai, vllm, deepseek, openrouter, claude-cli."
     )
 
 
@@ -315,6 +416,7 @@ def run_one(
     forage: bool = False,
     show_solution: bool = False,
     resume_from: Path | None = None,
+    prior_attempts: list[str] | None = None,
 ) -> dict:
     """Fully interactive mode: run one episode through Episode.run()."""
     engine = OCGEngine(
@@ -340,6 +442,7 @@ def run_one(
             show_solution=show_solution,
             log_path=log_path,
             resume_from=resume_from,
+            prior_attempts=list(prior_attempts or []),
         )
         outcome = episode.run()
     finally:
@@ -816,7 +919,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--provider",
         default="anthropic",
-        choices=["anthropic", "openai", "vllm", "deepseek", "claude-cli"],
+        choices=["anthropic", "openai", "vllm", "deepseek", "openrouter", "claude-cli"],
         help="Tool-calling provider",
     )
     ap.add_argument(
@@ -843,7 +946,69 @@ def main(argv: list[str] | None = None) -> int:
         "and visible-content tokens.  Default 128000 (the "
         "Opus 4.7 standard ceiling).  Note: this is the "
         "per-turn OUTPUT cap, distinct from the model's "
-        "input context window.",
+        "input context window.  0 = no cap (openai/vllm only): the "
+        "request omits max_tokens, the server fills the remaining "
+        "context window, and a `length` finish is recorded as "
+        "context_overflow.",
+    )
+    ap.add_argument(
+        "--context-limit",
+        type=int,
+        default=None,
+        help="(openai/vllm) The served context window in tokens.  Used "
+        "to classify a capped `length` finish that still filled the "
+        "window; recorded in the run config.",
+    )
+    ap.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="(openai/vllm) Sampling seed.  Omitted unless given: a "
+        "fixed seed makes repeated sweeps replay each other.",
+    )
+    ap.add_argument(
+        "--top-p",
+        type=float,
+        default=None,
+        help="(openai/vllm) Nucleus sampling; omitted unless given.",
+    )
+    ap.add_argument(
+        "--stream",
+        action="store_true",
+        help="(openai/vllm) Stream the response (SSE) and reassemble it "
+        "into one turn.  Required behind proxies that cut an idle "
+        "connection after a fixed time (Cloudflare: 100 s).",
+    )
+    ap.add_argument(
+        "--extra-body",
+        default=None,
+        help="(openai/vllm) JSON object merged into every request body "
+        "for endpoint-specific fields, e.g. "
+        '\'{"top_k": 20, "chat_template_kwargs": {"enable_thinking": true}}\'.',
+    )
+    ap.add_argument(
+        "--no-reasoning-roundtrip",
+        action="store_true",
+        help="(openai/vllm) Do not re-send captured reasoning_content on "
+        "later turns.  The chain is still logged.",
+    )
+    ap.add_argument(
+        "--context-budget",
+        type=int,
+        default=None,
+        help="(openai/vllm) Cap on the total context (prompt estimate + "
+        "generation reserve) in flight across all workers, in tokens.  "
+        "Set it below the server's KV cache so concurrent episodes keep "
+        "their cached prefixes instead of evicting each other; one "
+        "request is always admitted.  --concurrency stays the maximum "
+        "width.",
+    )
+    ap.add_argument(
+        "--generation-reserve",
+        type=int,
+        default=16384,
+        help="(openai/vllm) Tokens reserved per in-flight request for its "
+        "own output when --context-budget is set (default 16384).",
     )
     ap.add_argument(
         "--temperature",
@@ -856,17 +1021,15 @@ def main(argv: list[str] | None = None) -> int:
         "--effort",
         default="max",
         choices=["off", "low", "medium", "high", "xhigh", "max"],
-        help="Anthropic effort level (output_config.effort).  "
-        "Controls thinking depth AND overall token spend "
-        "(text + tool calls).  'off' omits the parameter "
-        "(model default = high).  'xhigh' is Anthropic's "
-        "recommended starting point for coding/agentic work; "
-        "'max' is reserved for genuinely frontier problems.  "
-        "Empirical note from 2026-05-02 yugi-bench tests: "
-        "for puzzles where most cost is conversation re-"
-        "processing (cache_read), effort barely shifts "
-        "total $ — xhigh saved ~5%% vs max on a 44-turn "
-        "puzzle.  Honoured only by the anthropic provider.",
+        help="Reasoning effort.  anthropic: output_config.effort; "
+        "openai, vllm and openrouter: reasoning_effort, passed "
+        "through as given (the endpoint declares its own ladder); "
+        "deepseek: reasoning_effort, low and medium mapped to high "
+        "and xhigh to max.  'off' omits the parameter (the model's "
+        "default).  Empirical note from 2026-05-02 yugi-bench tests "
+        "(anthropic): for puzzles where most cost is conversation "
+        "re-processing (cache_read), effort barely shifts total $ — "
+        "xhigh saved ~5%% vs max on a 44-turn puzzle.",
     )
     ap.add_argument(
         "--no-adaptive-thinking",
@@ -894,6 +1057,84 @@ def main(argv: list[str] | None = None) -> int:
         "Use this for very large sweeps where the extra "
         "I/O matters; otherwise leave it on for full "
         "forensic visibility.",
+    )
+    # --- OpenRouter-specific.  Ignored by every other provider.
+    ap.add_argument(
+        "--or-daily-cap",
+        type=int,
+        default=None,
+        help="OpenRouter free-tier requests per UTC day.  "
+        "Default: read from the account (1000 with >=$10 of "
+        "credit ever purchased, else 50).  0 disables the "
+        "counter — correct for paid slugs, wrong for ':free' "
+        "ones.  The allowance is account-wide, so the counter "
+        "is shared with every other run against the same key.",
+    )
+    ap.add_argument(
+        "--or-budget-file",
+        default=None,
+        help="Where the shared daily counter lives.  Default "
+        "~/.cache/yugi-bench/openrouter-budget.json.  Do NOT "
+        "point a second run at a different file while a sweep is "
+        "live on the same key: the allowance is enforced per "
+        "ACCOUNT and the file is only our view of it, so two "
+        "files means the sweep's counter reads high and believes "
+        "it has requests the other run already spent.",
+    )
+    ap.add_argument(
+        "--or-rpm",
+        type=int,
+        default=20,
+        help="OpenRouter request pacing ceiling (default 20, the "
+        "free-tier per-minute limit).  Pacing is cheaper than "
+        "backoff: a 429 measures nothing and still costs a retry.",
+    )
+    ap.add_argument(
+        "--or-seed",
+        type=int,
+        default=None,
+        help="Seed sent to OpenRouter, if the model declares support.",
+    )
+    ap.add_argument(
+        "--or-provider-only",
+        action="append",
+        default=None,
+        help="Pin OpenRouter routing to this upstream provider "
+        "(repeatable).  Endpoints of one model can differ in "
+        "output ceiling and context window, and being routed to "
+        "a smaller one truncates silently.  Pass "
+        "--or-context-limit alongside this: the catalogue's "
+        "model-level window can exceed a pinned endpoint's.",
+    )
+    ap.add_argument(
+        "--or-context-limit",
+        type=int,
+        default=None,
+        help="Override the context window used to size max_tokens "
+        "per turn.  Defaults to the catalogue value.",
+    )
+    ap.add_argument(
+        "--or-allow-data-collection",
+        action="store_true",
+        help="Lift the default 'provider.data_collection: deny'.  "
+        "By default OpenRouter refuses to route rather than "
+        "send puzzles to an endpoint that trains on them — "
+        "contamination is what this benchmark measures, so "
+        "training on it is a first-order harm.  Several free "
+        "endpoints are training-enabled and unroutable without "
+        "this flag; setting it is a deliberate per-run choice "
+        "and is recorded in the per-puzzle config log.",
+    )
+    ap.add_argument(
+        "--or-no-reasoning-roundtrip",
+        action="store_true",
+        help="Stop re-sending each assistant turn's reasoning chain "
+        "on subsequent calls.  The round-trip is on by default "
+        "(OpenRouter's guidance for tool use, and what the "
+        "DeepSeek reference run does, where it is mandatory), "
+        "but it is also the dominant term in context growth "
+        "across a long episode.  The chain is still captured "
+        "into the log either way.",
     )
     ap.add_argument(
         "--max-tool-calls", type=int, default=500, help="Per-episode tool-call budget (default 500)"
@@ -952,15 +1193,16 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--forage",
         action="store_true",
-        help="Enable inspection tools (get_state, "
-        "pending_decision, inspect_card, get_glossary) "
-        "AND give the model the full omniscient state + "
-        "full card glossary in the system prompt.  "
-        "Without --forage, fully interactive mode plays "
-        "'like a real duel': model sees only what the engine reveals "
-        "to the player normally (no deck contents, no "
-        "opp set spell/trap identities), and the only "
-        "non-response tool available is `restart`.",
+        help="Information-gathering mode: the system prompt "
+        "carries no game state and no card glossary, and the "
+        "model reads them with the inspection tools, "
+        "inspect_card included.  Without --forage (the "
+        "default) the system prompt carries the puzzle's "
+        "omniscient starting state (decks, the opponent's "
+        "hand and set cards named) and the full glossary; "
+        "get_state, pending_decision, get_glossary and "
+        "restart are available in both modes, and get_state "
+        "renders either player's view on request.",
     )
     ap.add_argument(
         "--show-solution",
@@ -1008,6 +1250,16 @@ def main(argv: list[str] | None = None) -> int:
         "engine feedback between them.  "
         "Mutually exclusive with --interactive.",
     )
+    ap.add_argument(
+        "--force-unlock",
+        action="store_true",
+        help="Start even if the results dir holds a live sweep lock.  "
+        "The lock exists because two runners over one dir re-run "
+        "the same in-flight puzzles and pay twice for one "
+        "measurement; a lock whose PID is gone is already taken "
+        "over automatically, so use this only when the holder is "
+        "on another machine and you have confirmed it is dead.",
+    )
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
 
@@ -1030,11 +1282,37 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = args.results_root / run_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    lock = _acquire_sweep_lock(out_dir, force=args.force_unlock)
+    if lock is None:
+        return 2
+
     kwargs: dict = {"max_tokens": args.max_tokens, "temperature": args.temperature}
     if args.api_key:
         kwargs["api_key"] = args.api_key
     if args.base_url and args.provider in ("openai", "vllm"):
         kwargs["base_url"] = args.base_url
+    if args.provider in ("openai", "vllm"):
+        # --effort passes through verbatim (the endpoint declares its own
+        # ladder: Qwen3.8 takes xhigh/medium/low, OpenAI high/medium/low);
+        # "off" omits the parameter.  --max-tokens 0 means window-bound.
+        kwargs["reasoning_effort"] = args.effort if args.effort != "off" else None
+        kwargs["max_tokens"] = args.max_tokens if args.max_tokens > 0 else None
+        kwargs["reasoning_roundtrip"] = not args.no_reasoning_roundtrip
+        kwargs["stream"] = args.stream
+        if args.context_limit is not None:
+            kwargs["context_limit"] = args.context_limit
+        if args.seed is not None:
+            kwargs["seed"] = args.seed
+        if args.top_p is not None:
+            kwargs["top_p"] = args.top_p
+        if args.extra_body:
+            extra = json.loads(args.extra_body)
+            if not isinstance(extra, dict):
+                ap.error("--extra-body must be a JSON object")
+            kwargs["extra_body"] = extra
+        if args.context_budget:
+            kwargs["context_budget"] = args.context_budget
+            kwargs["generation_reserve"] = args.generation_reserve
     if args.provider_timeout_seconds is not None and args.provider == "claude-cli":
         kwargs["timeout_seconds"] = args.provider_timeout_seconds
     if args.provider == "deepseek":
@@ -1047,6 +1325,31 @@ def main(argv: list[str] | None = None) -> int:
         elif eff == "xhigh":
             eff = "max"
         kwargs["reasoning_effort"] = eff if eff != "off" else None
+    if args.provider == "openrouter":
+        # OpenRouter takes the full effort ladder its models declare, so
+        # --effort passes through unmapped.  max_tokens is a REQUEST: the
+        # provider clamps it down to the model's published ceiling (the
+        # runner's 128k default exceeds several open-weight caps) and
+        # further down so prompt + output fit the context window.
+        kwargs["reasoning_effort"] = args.effort if args.effort != "off" else None
+        kwargs["seed"] = args.or_seed
+        kwargs["rpm"] = args.or_rpm
+        kwargs["allow_data_collection"] = args.or_allow_data_collection
+        kwargs["reasoning_roundtrip"] = not args.or_no_reasoning_roundtrip
+        if args.or_provider_only:
+            kwargs["provider_only"] = args.or_provider_only
+        if args.or_context_limit:
+            kwargs["context_limit"] = args.or_context_limit
+        if args.or_budget_file:
+            kwargs["budget_file"] = args.or_budget_file
+        if args.or_daily_cap is not None:
+            kwargs["daily_cap"] = args.or_daily_cap or None
+        if args.base_url:
+            kwargs["base_url"] = args.base_url
+        # One sweep-level provenance log: which endpoint served each call,
+        # native token counts, per-call cost.  None of it is
+        # reconstructible after the fact.
+        kwargs["call_log_path"] = str(out_dir / "openrouter-calls.jsonl")
     if args.provider == "anthropic":
         kwargs["effort"] = args.effort if args.effort != "off" else None
         kwargs["adaptive_thinking"] = not args.no_adaptive_thinking
@@ -1168,7 +1471,9 @@ def main(argv: list[str] | None = None) -> int:
         # the loop from the recorded crash point (no API calls for the
         # already-completed turns).  If the rebuild fails (corrupt
         # JSONL, replay divergence), Episode raises ResumeError and we
-        # fall back to a fresh run by unlinking the stale trace.
+        # run the puzzle afresh, keeping the stale trace beside the new
+        # one: its paid turns are evidence, and an attempt ledger must
+        # be able to count it.
         resume_from = log_path if log_path.exists() else None
         try:
             outcome = run_one(
@@ -1187,13 +1492,16 @@ def main(argv: list[str] | None = None) -> int:
                 resume_from=resume_from,
             )
         except ResumeError as e:
-            # Rebuild from the stale JSONL failed.  Drop it and try
-            # again from scratch.
-            print(f"[{iid}] resume failed ({e}), retrying fresh", file=sys.stderr)
-            try:
-                log_path.unlink()
-            except FileNotFoundError:
-                pass
+            # Rebuild from the stale JSONL failed.  Keep it under a name
+            # that no *.jsonl glob picks up as a puzzle's trace, and name
+            # it in the fresh trace's prior_attempt record.
+            kept = log_path.with_name(
+                f"{log_path.name}.resume-failed-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+            )
+            log_path.rename(kept)
+            print(
+                f"[{iid}] resume failed ({e}); kept as {kept.name}, retrying fresh", file=sys.stderr
+            )
             try:
                 outcome = run_one(
                     inst,
@@ -1208,6 +1516,7 @@ def main(argv: list[str] | None = None) -> int:
                     verbose=args.verbose,
                     forage=args.forage,
                     show_solution=args.show_solution,
+                    prior_attempts=[kept.name],
                 )
             except Exception as e2:  # noqa: BLE001
                 outcome = {

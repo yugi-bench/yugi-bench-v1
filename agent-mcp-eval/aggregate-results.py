@@ -2,8 +2,10 @@
 """Aggregate per-session results from a host-install batch run.
 
 Walks ``~/yugi-bench-runs/`` (or any directory passed via ``--runs-root``),
-reads each session's ``metadata.json`` and ``results/<puzzle_id>.jsonl``,
-extracts the outcome, and produces:
+reads each session's ``metadata.json`` and its per-puzzle JSONL — from
+``<results-root>/<agent>/<puzzle_id>.jsonl`` in the current layout, or
+from ``<workspace>/results/`` in legacy trees — extracts the outcome, and
+produces:
 
   - ``<runs-root>/_summary.json``    — full structured aggregate
   - ``<runs-root>/_summary.csv``     — one row per session, spreadsheet-friendly
@@ -19,6 +21,10 @@ Sessions are classified as:
   - ``win``                — outcome.winner == 0 (player won)
   - ``loss``               — outcome.winner == 1 (opponent won, engine
                              reached a clean game_over)
+  - ``out_of_context``     — agent exhausted the model's native context
+                             (auto-compaction disabled) mid-solve with no
+                             game_over: a LEGITIMATE non-win failure the
+                             model owns.  A final result — NOT re-run.
   - ``incomplete``         — outcome.termination is e.g.
                              ``agent_disconnected`` or
                              ``tool_budget_exhausted`` — engine did not
@@ -29,9 +35,10 @@ Sessions are classified as:
   - ``no_outcome``         — JSONL exists but never wrote an ``outcome``
                              event (process killed mid-run)
 
-Anything not in ``{win, loss}`` lands in the regenerate-list — those are
-the puzzles where you don't yet have a valid evaluation, regardless of
-whether the engine, the agent, or the harness was the one that bailed.
+Anything not in ``{win, loss, out_of_context}`` lands in the regenerate-list
+— those are the puzzles where you don't yet have a valid evaluation,
+regardless of whether the engine, the agent, or the harness was the one
+that bailed.
 
 Usage:
   ./agent-mcp-eval/aggregate-results.py
@@ -86,10 +93,43 @@ def _classify(outcome: dict | None) -> str:
         return "no_outcome"
     if outcome.get("termination") == "game_over":
         return "win" if outcome.get("winner") == 0 else "loss"
+    # out_of_context = a LEGITIMATE failure: the agent exhausted the model's
+    # native context (auto-compaction disabled) mid-solve without reaching a
+    # game_over.  This is a real non-win result the model "owns" (it couldn't
+    # solve within its own context), distinct from infra "incomplete" — so it
+    # is a final evaluation outcome and is NOT regenerated/re-run.
+    if (
+        outcome.get("termination") == "out_of_context"
+        or outcome.get("failure_kind") == "out_of_context"
+    ):
+        return "out_of_context"
     return "incomplete"
 
 
-def _scan_workspace(workspace: Path) -> SessionResult | None:
+def _result_jsonl(workspace: Path, puzzle_id: str, agent: str | None, results_root: Path) -> Path:
+    """Where this workspace's per-puzzle log lives.
+
+    Two layouts coexist.  The CURRENT one keeps workspaces as scratch and
+    writes the durable log to ``<results-root>/<agent>/<id>.jsonl``; the
+    legacy one wrote it inside the workspace.  Prefer whichever exists,
+    falling back to the legacy path so a missing file still reports
+    against the location the older trees used.
+
+    Getting this wrong is not a silent no-op: a workspace whose result
+    lives in the results tree would be classified ``no_jsonl`` and land
+    in the regenerate list, i.e. the aggregator would tell you to re-run
+    puzzles that are already finished."""
+    legacy = workspace / "results" / f"{puzzle_id}.jsonl"
+    if legacy.exists():
+        return legacy
+    if agent:
+        durable = results_root / agent / f"{puzzle_id}.jsonl"
+        if durable.exists():
+            return durable
+    return legacy
+
+
+def _scan_workspace(workspace: Path, results_root: Path) -> SessionResult | None:
     meta_path = workspace / "metadata.json"
     if not meta_path.exists():
         # Not a yugi-bench session directory; skip silently.
@@ -115,7 +155,7 @@ def _scan_workspace(workspace: Path) -> SessionResult | None:
         max_tool_calls=meta.get("max_tool_calls"),
     )
 
-    jsonl_path = workspace / "results" / f"{res.puzzle_id}.jsonl"
+    jsonl_path = _result_jsonl(workspace, res.puzzle_id, res.agent, results_root)
     if not jsonl_path.exists():
         res.status = "no_jsonl"
         return res
@@ -163,14 +203,34 @@ def _scan_workspace(workspace: Path) -> SessionResult | None:
     return res
 
 
-def _aggregate(runs_root: Path, since: str | None) -> list[SessionResult]:
+def _walk_workspaces(runs_root: Path) -> list[Path]:
+    """Every workspace under runs_root, in both layouts.
+
+    Legacy trees put workspaces directly at ``<runs-root>/<puzzle_id>-<ts>/``;
+    the current layout groups them per agent at ``<runs-root>/<agent>/<puzzle_id>/``.
+    A directory is a workspace iff it holds metadata.json, so descend one
+    level into anything that isn't one rather than guess agent names."""
+    out: list[Path] = []
+    for entry in sorted(runs_root.iterdir()):
+        if not entry.is_dir():
+            continue
+        if (entry / "metadata.json").exists():
+            out.append(entry)
+            continue
+        out.extend(
+            sub
+            for sub in sorted(entry.iterdir())
+            if sub.is_dir() and (sub / "metadata.json").exists()
+        )
+    return out
+
+
+def _aggregate(runs_root: Path, results_root: Path, since: str | None) -> list[SessionResult]:
     if not runs_root.is_dir():
         print(f"[aggregate] runs-root does not exist: {runs_root}", file=sys.stderr)
         sys.exit(2)
     results: list[SessionResult] = []
-    for entry in sorted(runs_root.iterdir()):
-        if not entry.is_dir():
-            continue
+    for entry in _walk_workspaces(runs_root):
         if since and entry.name < f"yugioh_puzzle_zzz-{since}":
             # Crude lexicographic filter: workspace names embed an
             # ISO timestamp suffix, so since="2026-05-04T00-00-00"
@@ -178,7 +238,7 @@ def _aggregate(runs_root: Path, since: str | None) -> list[SessionResult]:
             ts_suffix = entry.name.rsplit("-", 1)[-1] if "-" in entry.name else ""
             if ts_suffix < since:
                 continue
-        res = _scan_workspace(entry)
+        res = _scan_workspace(entry, results_root)
         if res is not None:
             results.append(res)
     return results
@@ -222,7 +282,7 @@ def _write_md(out: Path, results: list[SessionResult], counts: Counter) -> None:
         "| Status | Count |",
         "|---|---:|",
     ]
-    for k in ("win", "loss", "incomplete", "no_outcome", "no_jsonl", "error"):
+    for k in ("win", "loss", "out_of_context", "incomplete", "no_outcome", "no_jsonl", "error"):
         if counts.get(k):
             lines.append(f"| {k} | {counts[k]} |")
     lines += ["", "## Per-session detail", ""]
@@ -252,6 +312,13 @@ def main(argv: list[str] | None = None) -> int:
         "Defaults to $YUGI_RUNS_ROOT or ~/yugi-bench-runs.",
     )
     ap.add_argument(
+        "--results-root",
+        default=None,
+        help="Root of the durable per-puzzle logs (<results-root>/<agent>/<id>.jsonl). "
+        "Defaults to $YUGI_RESULTS_ROOT or ~/yugi-bench-results.  Legacy "
+        "in-workspace results are still found without it.",
+    )
+    ap.add_argument(
         "--since",
         default=None,
         help="Filter to workspaces with a started_at timestamp "
@@ -267,7 +334,17 @@ def main(argv: list[str] | None = None) -> int:
         .resolve()
     )
 
-    results = _aggregate(runs_root, args.since)
+    results_root = (
+        Path(
+            args.results_root
+            or os.environ.get("YUGI_RESULTS_ROOT")
+            or (Path.home() / "yugi-bench-results")
+        )
+        .expanduser()
+        .resolve()
+    )
+
+    results = _aggregate(runs_root, results_root, args.since)
     if not results:
         print(f"[aggregate] no sessions found under {runs_root}", file=sys.stderr)
         return 1
@@ -336,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     # Stdout summary
     print(f"yugi-bench host-install batch summary  ({runs_root})")
     print(f"  sessions scanned: {len(results)}")
-    for k in ("win", "loss", "incomplete", "no_outcome", "no_jsonl", "error"):
+    for k in ("win", "loss", "out_of_context", "incomplete", "no_outcome", "no_jsonl", "error"):
         if counts.get(k):
             print(f"  {k:14s} {counts[k]}")
     if len(by_agent) > 1:

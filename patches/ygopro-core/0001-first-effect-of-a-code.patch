@@ -1,0 +1,44 @@
+Card.SetFlagEffectLabel and the fusion-material lookups: the first effect of a code, on every standard library
+
+std::multimap::find may return any element whose key matches; the C++ standard does not say which. libstdc++
+returns the first (the lower bound), as does the macOS build that v1 was run and verified on. The libc++ in Apple's
+current command-line tools (_LIBCPP_VERSION 220106) returns the first match met while descending the tree, which can
+be a later one.
+
+Card.SetFlagEffectLabel wrote to the effect find() returned, while Card.GetFlagEffectLabel reports the labels in key
+order, so a script that sets a label and reads the first one back saw its own write only on some builds. Puzzle
+f57844ca's winning line depends on this: Van'Dalgyon the Dark Dragon Lord holds three flag effects of one code, and
+its trigger is offered only if the label its handler sets is read back. card::fusion_check and
+card::fusion_filter_valid iterate forward from a find() result, so on such a build they could skip a card's first
+EFFECT_FUSION_MATERIAL effect.
+
+lower_bound makes all three start at the first effect of the code, whatever the standard library. Applies to
+ygopro-core a7992f45 (the v1 pin) and 93eff32a.
+
+diff --git a/card.cpp b/card.cpp
+index 0caee7d..4e4ff99 100644
+--- a/card.cpp
++++ b/card.cpp
+@@ -2964,3 +2964,3 @@ int32_t card::fusion_check(group* fusion_m, group* cg, uint32_t chkf) {
+ 	effect* peffect = nullptr;
+-	auto ecit = single_effect.find(EFFECT_FUSION_MATERIAL);
++	auto ecit = single_effect.lower_bound(EFFECT_FUSION_MATERIAL); // the first of several, whatever the standard library
+ 	for (; ecit != single_effect.end(); ++ecit) {
+@@ -2988,3 +2988,3 @@ void card::fusion_filter_valid(group* fusion_m, group* cg, uint32_t chkf, effect
+ 	effect* peffect = nullptr;
+-	auto ecit = single_effect.find(EFFECT_FUSION_MATERIAL);
++	auto ecit = single_effect.lower_bound(EFFECT_FUSION_MATERIAL); // the first of several, whatever the standard library
+ 	for (; ecit != single_effect.end(); ++ecit) {
+diff --git a/libcard.cpp b/libcard.cpp
+index c0236a3..ecc0f93 100644
+--- a/libcard.cpp
++++ b/libcard.cpp
+@@ -1219,4 +1219,6 @@ LUA_FUNCTION(SetFlagEffectLabel) {
+ 	auto lab = lua_get<uint32_t>(L, 3);
+-	auto eit = self->single_effect.find(code);
+-	if(eit == self->single_effect.end())
++	// The first flag effect with this code, the one GetFlagEffectLabel reports first. find() on a multimap may return
++	// any of several equal keys, and standard libraries differ in which.
++	auto eit = self->single_effect.lower_bound(code);
++	if(eit == self->single_effect.end() || eit->first != code)
+ 		lua_pushboolean(L, FALSE);

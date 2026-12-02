@@ -36,7 +36,7 @@ jobs:
       - name: Verify package imports
         run: |
           python -c "import engine.core, engine.harness, engine.state, engine.tools, engine.episode, engine.replay, engine.multi_attempt"
-          python -c "import providers, providers.anthropic, providers.openai, providers.deepseek, providers.claude_cli"
+          python -c "import providers, providers.anthropic, providers.openai, providers.deepseek, providers.openrouter, providers.claude_cli"
           python -c "import lib.prompt_builder, lib.grammar, lib.glossary, lib.state_render, lib.puzzle_preamble"
           python -c "import dataset.build_benchmark, dataset.build_verified_subset, dataset.enrich, dataset.dump_prompt"
 
@@ -51,5 +51,4 @@ jobs:
 
       - name: Run engine-free unit tests
         run: |
-          python -m pytest tests/ -q \
-              --ignore=tests/test_episode_smoke.py
+          python -m pytest tests/ -q

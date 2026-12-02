@@ -34,6 +34,7 @@ from .base import (
 from .claude_cli import ClaudeCLIToolProvider
 from .deepseek import DeepSeekToolProvider
 from .openai import OpenAIToolProvider, VLLMToolProvider
+from .openrouter import OpenRouterToolProvider
 
 __all__ = [
     # LCD types
@@ -47,6 +48,7 @@ __all__ = [
     "ClaudeCLIToolProvider",
     "DeepSeekToolProvider",
     "OpenAIToolProvider",
+    "OpenRouterToolProvider",
     "VLLMToolProvider",
     "get_provider",
 ]
@@ -64,16 +66,20 @@ def get_provider(name: str, model: str, **kwargs):
       openai    | chatgpt | gpt  -> OpenAIToolProvider
       vllm      | vllm-server    -> VLLMToolProvider
       deepseek                   -> DeepSeekToolProvider
+      openrouter | or            -> OpenRouterToolProvider
       lmstudio  | lm-studio      -> OpenAIToolProvider with localhost defaults
       claude-cli                 -> ClaudeCLIToolProvider
 
     Provider-specific kwargs:
-      effort                  (anthropic, deepseek)  - reasoning effort
+      effort                  (anthropic, deepseek, openrouter) - reasoning effort
       adaptive_thinking       (anthropic)            - default True
-      reasoning_effort        (deepseek)             - alias for effort
+      reasoning_effort        (deepseek, openrouter) - alias for effort
       base_url                (openai, vllm, etc.)   - endpoint override
       api_key                 (all)                  - falls back to env
       max_tokens, temperature (all)                  - per-turn caps
+      daily_cap, budget_file  (openrouter)           - free-tier allowance
+      allow_data_collection   (openrouter)           - default False (deny)
+      provider_only, seed     (openrouter)           - routing + determinism
     """
     name = name.lower()
     if name in ("anthropic", "claude"):
@@ -100,6 +106,17 @@ def get_provider(name: str, model: str, **kwargs):
         if eff and eff != "off":
             kwargs["reasoning_effort"] = eff
         return DeepSeekToolProvider(model=model, **kwargs)
+    if name in ("openrouter", "or"):
+        # OpenRouter takes the full effort ladder its models declare
+        # (max/xhigh/high/medium/low/minimal/none), so no remapping — but
+        # accept `effort` as an alias for parity with the other providers.
+        eff = kwargs.pop("reasoning_effort", None)
+        if eff is None:
+            eff = kwargs.pop("effort", None)
+        else:
+            kwargs.pop("effort", None)
+        kwargs["reasoning_effort"] = None if eff in (None, "off") else eff
+        return OpenRouterToolProvider(model=model, **kwargs)
     if name in ("claude-cli", "claude_cli"):
         kwargs = {k: v for k, v in kwargs.items() if k not in ("api_key", "base_url")}
         return ClaudeCLIToolProvider(model=model, **kwargs)

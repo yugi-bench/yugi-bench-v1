@@ -57,6 +57,24 @@ def test_deepseek_provider_attrs():
     assert p.model == "deepseek-v4-pro"
 
 
+def test_openrouter_provider_attrs(tmp_path):
+    # model_meta is injected so construction stays offline: this provider
+    # otherwise reads the live catalogue, deliberately, so a typo'd slug
+    # fails before the sweep starts.  Full coverage: test_openrouter_provider.py
+    from providers.openrouter import OpenRouterToolProvider
+
+    p = OpenRouterToolProvider(
+        model="nvidia/nemotron-3-ultra-550b-a55b:free",
+        api_key="test-fake-key",
+        model_meta={"id": "x", "top_provider": {}, "supported_parameters": []},
+        budget_file=tmp_path / "budget.json",
+        daily_cap=1000,
+    )
+    assert p.name == "openrouter"
+    assert p.model == "nvidia/nemotron-3-ultra-550b-a55b:free"
+    assert p.provider_config_for_log()["name"] == "openrouter"
+
+
 def test_claude_cli_provider_attrs():
     import shutil
 

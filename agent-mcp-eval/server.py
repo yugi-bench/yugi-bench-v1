@@ -254,13 +254,58 @@ def _container_tool_set() -> list[dict[str, Any]]:
 # a new container starts with the same results-dir bind-mount.  Without
 # this guard, opening the JSONL log file in "w" mode would truncate any
 # prior run's results.  Instead:
-#   - "complete" (has outcome event)  → refuse to overwrite, exit 0
-#   - "partial"  (events but no outcome) → archive under a timestamped
-#                                          .partial-<ts>.jsonl name and
-#                                          start fresh
+#   - "complete" (has a GENUINE terminal: real game_over, tool_budget_
+#                 exhausted, or a recorded_by=run-batch terminal failure)
+#                                      → refuse to overwrite, exit 0
+#   - "partial"  (events but no genuine terminal — INCLUDING an aborted
+#                 agent_disconnected / provider-error outcome) → archive under
+#                 a timestamped .partial-<ts>.jsonl name and start fresh
 #   - "corrupt"  (couldn't parse)     → same as partial
 #   - "fresh"    (missing or empty)   → proceed normally
+# A merely interrupted attempt (agent_disconnected etc.) must NOT count as
+# complete — otherwise an aborted puzzle is wrongly treated as finished and
+# never re-runs.  (Genuine-terminal test mirrors run_batch_core._is_genuine_
+# terminal; keep the two in sync.)
 # ---------------------------------------------------------------------------
+
+_GENUINE_TERMINAL_TERMINATIONS = frozenset({"game_over", "tool_budget_exhausted"})
+
+
+def _is_genuine_terminal(event: object) -> bool:
+    """True iff an outcome event marks the puzzle as ACTUALLY FINISHED.
+
+    Finished means the model got to play and reached a conclusion — it won, it
+    lost, it conceded, or it spent its budget.  All of those are benchmark
+    RESULTS, and re-running one is not error recovery, it is re-running a
+    finished experiment.
+
+    Not finished means the model never got to play at all: no MCP server, no
+    API access, a container that would not start.  Those are infrastructure
+    failures and they SHOULD be retried.
+
+    `agent_disconnected` spans both, which is what made it dangerous.  The
+    engine writes it whenever the agent's stdio closes without a game_over —
+    equally for "the model gave up after 465 moves" and "the container never
+    started".  The discriminator is whether the model ever reached the engine:
+    tool_calls_used > 0 means it played, so the outcome is a result.
+
+    Keep this function byte-identical to its copy (server.py <-> run_batch_core);
+    a test enforces it.  The two disagreeing is not hypothetical: a stale image
+    once classified ANY outcome as complete while run-batch classified the same
+    event as retryable, and the puzzle deadlocked — the container refusing to
+    overwrite a file the host kept asking it to rewrite.
+    """
+    if not isinstance(event, dict) or event.get("type") != "outcome":
+        return False
+    if event.get("game_over") is True:
+        return True
+    if event.get("recorded_by") == "run-batch":
+        return True
+    if event.get("termination") in _GENUINE_TERMINAL_TERMINATIONS:
+        return True
+    if event.get("termination") == "agent_disconnected":
+        return (event.get("tool_calls_used") or 0) > 0
+    return False
 
 
 def _classify_existing_log(log_path: Path) -> str:
@@ -282,7 +327,7 @@ def _classify_existing_log(log_path: Path) -> str:
                     event = json.loads(line)
                 except Exception:
                     return "corrupt"
-                if event.get("type") == "outcome":
+                if _is_genuine_terminal(event):
                     return "complete"
         return "partial"
     except Exception:
@@ -316,11 +361,19 @@ def _handle_existing_log(log_path: Path, puzzle_id: str) -> bool:
             f"JSONL to {backup.name} before fresh run.\n"
         )
     except OSError as e:
+        # rename() fails on some bind-mount volumes (podman on macOS: EXDEV /
+        # EPERM even within one dir).  A partial/corrupt log holds NO genuine
+        # result (the "complete" case already returned False above), so do NOT
+        # block the re-run — proceed and let the fresh `open(log_path, "w")`
+        # below overwrite it.  Aborting here caused an infinite "connection
+        # closed: initialize response" loop for every puzzle whose results dir
+        # already held a crashed partial log.  (run_batch_core also pre-archives
+        # host-side, where rename works, so this path is a belt-and-braces
+        # fallback for a standalone container run.)
         sys.stderr.write(
-            f"[yugi-bench-container] {puzzle_id}: could not archive existing "
-            f"JSONL ({e}); aborting to preserve data.\n"
+            f"[yugi-bench-container] {puzzle_id}: could not archive {classification} "
+            f"JSONL ({e}); proceeding with a fresh run (the partial log will be overwritten).\n"
         )
-        return False
     return True
 
 
@@ -590,8 +643,10 @@ def _handle_tool_call(state: ServerState, name: str, arguments: dict[str, Any]) 
             "max_tool_calls": state.config.max_tool_calls,
             "tool_calls_remaining": state.config.max_tool_calls - state.tool_calls_used,
             "puzzle_id": state.config.puzzle_id,
-            "note": "Call this once at start. Inspection tools (get_state, "
-            "pending_decision, get_glossary) are also free.",
+            "note": "Call this once at start. This is the only free tool: "
+            "every other call, inspection (get_state, pending_decision, "
+            "get_glossary) and restart included, is charged against "
+            "max_tool_calls.",
         }
         return json.dumps(payload, default=str)
 
@@ -800,6 +855,7 @@ def _terminal_chain_drain(state: ServerState) -> None:
     auto-declines to fire.
     """
     drained = 0
+    drained_events: list[dict] = []
     while (
         not state.harness.state.game_over
         and state.harness.pending is not None
@@ -808,6 +864,7 @@ def _terminal_chain_drain(state: ServerState) -> None:
     ):
         try:
             step = state.harness.respond_select_chain(index=None)
+            drained_events.extend(step.events)
         except Exception as e:  # noqa: BLE001
             _log(
                 state,
@@ -832,16 +889,28 @@ def _terminal_chain_drain(state: ServerState) -> None:
                 break
         if step.game_over or state.harness.state.game_over:
             break
-    if drained:
-        _log(
-            state,
-            {
-                "type": "terminal_chain_drain",
-                "drained": drained,
-                "game_over": state.harness.state.game_over,
-                "winner": state.harness.state.winner,
-            },
-        )
+    # Logged unconditionally, and carrying the events the drain consumed. The
+    # drain can advance the engine to game over after the agent's last logged
+    # interaction, so without these the event stream does not witness a win
+    # the outcome record reports.
+    _log(
+        state,
+        {
+            "type": "terminal_chain_drain",
+            "drained": drained,
+            "events": drained_events,
+            "game_over": state.harness.state.game_over,
+            "winner": state.harness.state.winner,
+        },
+    )
+
+
+def _signed_lp(value: int) -> int:
+    """Life points arrive from the engine as a uint32, so a player driven below
+    zero reads as a value near 2**32. The outcome record carries the signed
+    value; the observation stream the agent sees is left as the engine renders
+    it."""
+    return value - (1 << 32) if value >= (1 << 31) else value
 
 
 def _emit_outcome(state: ServerState, termination: str, step: Any) -> None:
@@ -860,7 +929,7 @@ def _emit_outcome(state: ServerState, termination: str, step: Any) -> None:
         "win_reason": str(win_reason_raw) if win_reason_raw is not None else None,
         "win_reason_raw": win_reason_raw,
         "turn_count": s.turn_count,
-        "lp": list(s.lp),
+        "lp": [_signed_lp(v) for v in s.lp],
         "tool_calls_used": state.tool_calls_used,
         "auto_decline_count": state.auto_decline_count,
         "wallclock_seconds": round(time.time() - state.start_wallclock, 3),

@@ -9,12 +9,12 @@ on:
 # Engine-backed tests: full setup.sh build + pytest + replay-verify of
 # the shipped machine solutions. Confirms the dry-run path stays green
 # (no API key needed; pure libocgcore + harness + dataset + replay).
-# Allowed to soft-fail when upstream git sources are transiently down,
-# since the unit job already covers most code paths.
+# A failure here fails the workflow: the engine-backed tests are the only
+# ones that exercise the engine, the harness and the dataset together.
+# Transient upstream fetch failures are retried instead.
 jobs:
   engine:
     runs-on: ubuntu-latest
-    continue-on-error: true
 
     steps:
       - uses: actions/checkout@v4
@@ -39,8 +39,16 @@ jobs:
           sudo install -m 0755 bin/release/premake5 /usr/local/bin/premake5
           premake5 --version
 
-      - name: Bootstrap engine + Python deps via setup.sh
-        run: ./setup.sh --no-verify
+      - name: Bootstrap engine + Python deps via setup.sh (fetches retried)
+        run: |
+          # A later attempt passes --force, so a half-fetched component is fetched again rather than skipped.
+          for attempt in 1 2 3; do
+            if [ "$attempt" -eq 1 ]; then ./setup.sh --no-verify && exit 0
+            else ./setup.sh --no-verify --force && exit 0; fi
+            echo "setup.sh failed (attempt $attempt); retrying in 30 s" >&2
+            sleep 30
+          done
+          exit 1
 
       - name: Run full pytest suite (engine-backed)
         run: |

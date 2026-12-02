@@ -27,10 +27,9 @@ Examples::
     # Per-puzzle markdown table for a paper appendix
     python api-eval/aggregate.py results/run-x --format md --per-puzzle > supp/run-x.md
 
-The aggregator is designed to be run by reviewers and supplementary-
-material readers: drop a `runs/` tree into a freshly cloned yugi-bench
-checkout and `python api-eval/aggregate.py runs/<name>` reproduces the
-paper's headline numbers without API spend.
+Drop a `runs/` tree into a freshly cloned yugi-bench checkout and
+`python api-eval/aggregate.py runs/<name>` reproduces the headline
+numbers without API spend.
 """
 
 from __future__ import annotations
@@ -54,7 +53,10 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# The built dataset (setup.sh) if present, else the shipped selection, which carries the complexity ratings.
 DEFAULT_DATASET = REPO_ROOT / "data" / "yugioh_bench.jsonl"
+if not DEFAULT_DATASET.exists():
+    DEFAULT_DATASET = REPO_ROOT / "data" / "selection" / "yugioh_bench.jsonl"
 
 # Source-kind partition. "Official" sources are puzzles drawn from
 # Konami-shipped Yu-Gi-Oh! titles; "Community" sources are
@@ -66,6 +68,16 @@ OFFICIAL_SOURCES = {
     "World Championship",
 }
 COMMUNITY_SOURCES = {"Miscellaneous"}
+
+
+# Names of operational logs that share the sweep dir with puzzle traces
+# but must NOT be counted as puzzles. Long-term convention is `_`-prefix;
+# these are the pre-convention names still emitted by shipped code.
+_OPERATIONAL_LOG_NAMES = frozenset(
+    {
+        "openrouter-calls.jsonl",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -181,9 +193,22 @@ def load_dataset_metadata(dataset_path: Path) -> dict[str, dict]:
     return out
 
 
-def _classify_recorded(termination: str | None, winner: int | None, perspective: int) -> str:
+def _classify_recorded(
+    termination: str | None,
+    winner: int | None,
+    perspective: int,
+    stop_reason: str | None = None,
+) -> str:
     """Re-classify a recorded outcome row's (termination, winner) into the
-    aggregator's status taxonomy. Used only for ``has_recorded_mismatch``."""
+    aggregator's status taxonomy. Used only for ``has_recorded_mismatch``.
+
+    ``stop_reason`` comes from the trailing ``model_turn``, not the outcome
+    row, because Episode cannot tell a context overflow from a voluntary
+    stop — both are a turn with no tool_calls, and it writes
+    ``model_stopped_without_tool_call`` for either. Refining here keeps
+    ``--strict`` honest: without it every context-overflow puzzle reads as
+    a recorded-vs-derived mismatch, which is noise, not signal.
+    """
     if termination is None:
         return "no_outcome"
     if termination == "game_over":
@@ -191,6 +216,8 @@ def _classify_recorded(termination: str | None, winner: int | None, perspective:
             return "no_outcome"
         return "win" if winner == perspective else "loss"
     if termination == "model_stopped_without_tool_call":
+        if stop_reason in ("context_overflow", "length"):
+            return "context_overflow" if stop_reason == "context_overflow" else "output_cap"
         return "stopped"
     if termination == "tool_budget_exhausted":
         return "exhausted"
@@ -227,6 +254,7 @@ def derive_from_trace(jsonl_path: Path) -> dict[str, Any]:
     max_tool_calls: int | None = None
     tool_calls_count = 0
     last_model_turn_tool_calls: int | None = None
+    last_model_turn_stop_reason: str | None = None
     saw_msg_win = False
     win_winner: int | None = None
     win_reason: str | None = None
@@ -265,6 +293,7 @@ def derive_from_trace(jsonl_path: Path) -> dict[str, Any]:
                     tcs = rec.get("tool_calls") or []
                     tool_calls_count += len(tcs)
                     last_model_turn_tool_calls = len(tcs)
+                    last_model_turn_stop_reason = rec.get("stop_reason") or None
                     cumu = rec.get("cumulative") or {}
                     if isinstance(cumu, dict):
                         for k, v in cumu.items():
@@ -308,6 +337,30 @@ def derive_from_trace(jsonl_path: Path) -> dict[str, Any]:
 
         if saw_msg_win and win_winner is not None:
             status = "win" if win_winner == perspective else "loss"
+        elif last_model_turn_tool_calls == 0 and last_model_turn_stop_reason == "context_overflow":
+            # NOT a voluntary stop.  A provider that reports the prompt
+            # exceeding the model's context window returns a turn with no
+            # tool_calls, which is byte-identical in shape to the model
+            # choosing to stop — and would otherwise be counted as
+            # `stopped`, inflating the `model_stopped` figure.  The distinction
+            # survives only because the provider writes it into
+            # `stop_reason`; nothing else in the trace can recover it.
+            #
+            # Providers that never set this stop_reason are unaffected,
+            # so existing engines' numbers do not move.
+            status = "context_overflow"
+        elif last_model_turn_tool_calls == 0 and last_model_turn_stop_reason == "length":
+            # Also not a voluntary stop.  The model spent its entire
+            # per-turn output budget and was truncated mid-generation, so
+            # it never got as far as emitting a tool call.  That IS a real
+            # limit of the model — unlike a provider abort it must not be
+            # retried — but it is an OUTPUT CAP, not a decision to stop,
+            # and folding it into `stopped` inflates the same figure.
+            #
+            # Distinct from context_overflow: that is the PROMPT exceeding
+            # the window (the model never ran), this is the COMPLETION
+            # exceeding its cap (the model ran and did not finish).
+            status = "output_cap"
         elif last_model_turn_tool_calls == 0:
             # Voluntary surrender takes precedence over earlier errors:
             # if the model reached a clean "no tool_calls" turn at the
@@ -348,6 +401,7 @@ def derive_from_trace(jsonl_path: Path) -> dict[str, Any]:
             recorded.get("termination"),
             recorded.get("winner"),
             perspective,
+            last_model_turn_stop_reason,
         )
     return out
 
@@ -369,6 +423,13 @@ def collect_outcomes(
             continue
         for jsonl_path in sorted(run_path.glob("*.jsonl")):
             if jsonl_path.name.startswith("_"):
+                continue
+            # Operational logs sit in the sweep dir alongside puzzle traces
+            # (e.g. openrouter-calls.jsonl written by src/providers/openrouter.py).
+            # They are not puzzle traces and inflate the denominator if
+            # counted. Long-term these should be prefixed with `_`; for
+            # now, filter by known name.
+            if jsonl_path.name in _OPERATIONAL_LOG_NAMES:
                 continue
             iid = jsonl_path.stem
             derived = derive_from_trace(jsonl_path)

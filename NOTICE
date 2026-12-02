@@ -11,6 +11,8 @@ This product depends on third-party software:
     Licensed under the GNU Affero General Public License v3.0
     Sources are vendored at install time by `setup.sh` and built
     locally; binaries are not redistributed by this project.
+    The patches in `patches/ygopro-core/`, applied before the build,
+    are modifications of ygopro-core and are under its license.
 
   - ProjectIgnis BabelCDB (Yu-Gi-Oh! card database + script library)
     https://github.com/ProjectIgnis/BabelCDB
@@ -21,7 +23,7 @@ This product depends on third-party software:
 
   - ProjectIgnis Puzzles
     https://github.com/ProjectIgnis/Puzzles
-    The 217-puzzle benchmark is curated and complexity-tagged from
+    The 216-puzzle benchmark is curated and complexity-tagged from
     upstream Puzzles sources; the curation, complexity tiers,
     source-kind partition, and replay-verified machine solutions
     are released under this repository's license.

@@ -9,14 +9,13 @@
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
-[![Paper](https://img.shields.io/badge/paper-NeurIPS%202026%20ED-red.svg)](#citation)
 [![MCP](https://img.shields.io/badge/MCP-server-purple.svg)](agent-mcp-eval/README.md)
 [![Dataset](https://img.shields.io/badge/data-CC--BY--4.0-blueviolet.svg)](#license)
 
 A long-horizon tool-use benchmark for LLM agents on a deterministic
 Yu-Gi-Oh! rule engine.
 
-**217 single-turn-win puzzles.** The agent acts in an interactive,
+**216 single-turn-win puzzles.** The agent acts in an interactive,
 deterministic, fully-observable environment through a structured
 24-tool interface. Every "win" is verified by replaying the agent's
 tool calls through the real EDOPro / `ocgcore` engine, the same
@@ -52,7 +51,6 @@ evaluation.
 - [Aggregating runs](#aggregating-runs)
 - [Troubleshooting](#troubleshooting)
 - [Regenerating the benchmark](#regenerating-the-benchmark)
-- [Citation](#citation)
 - [License](#license)
 
 ## Quickstart — interactive benchmark via vLLM
@@ -109,6 +107,12 @@ System tools required: `g++` (C++17), `make`, `premake5`, `git`,
 Linux x86_64 + macOS expected to work but less tested. Build takes
 ~60 s on a 4-core machine; total `vendor/` footprint is ~475 MB.
 
+Before building, `setup.sh` applies `patches/ygopro-core/` to the pinned
+engine source. Each patch makes the engine behave the same whatever the
+C++ toolchain, and says why: without the first, an engine built against
+a recent libc++ (Apple's current command-line tools) loses one of the
+shipped solutions. A build made without the current patch set is rebuilt.
+
 Pin overrides (rarely needed; defaults are committed in `setup.sh`):
 
 ```bash
@@ -134,11 +138,15 @@ tool-use conversation logged as JSONL.
 ## Repo layout
 
 ```
-data/yugioh_bench.jsonl          Full benchmark — 217 playable puzzles,
+data/selection/                  What ships of the dataset: the 216 puzzles'
+                                 ids and complexity ratings, and the 133
+                                 ids of the verified subset (data/README.md).
+data/yugioh_bench.jsonl          Full benchmark — 216 playable puzzles,
                                  curated from upstream ProjectIgnis/Puzzles.
                                  GITIGNORED — produced locally by setup.sh
                                  from vendor/puzzles/ so nothing Konami-
-                                 derived ships from this repo.
+                                 derived ships from this repo; checked
+                                 against data/selection/.
 data/yugioh_bench_verified.jsonl Verified subset — 133 puzzles with a
                                  Konami-shipped gold solution.
                                  GITIGNORED — produced locally by setup.sh.
@@ -351,9 +359,9 @@ scripts under `agent-mcp-eval/{codex,claude}/`.
 ./agent-mcp-eval/build-image.sh
 
 # Prep N hermetic per-puzzle workspaces under ~/yugi-bench-runs/.
-# Default strategy is `easy` (full 217-puzzle dataset, sorted by
+# Default strategy is `easy` (full 216-puzzle dataset, sorted by
 # complexity); pass `--strategy verified-easy` to limit to the
-# 133-puzzle Konami-gold subset, or `--strategy all` to take all 217
+# 133-puzzle Konami-gold subset, or `--strategy all` to take all 216
 # regardless of --count.  Pick the per-agent prep-batch.sh; no --agent
 # flag.
 ./agent-mcp-eval/codex/prep-batch.sh  --count 10
@@ -415,8 +423,8 @@ python api-eval/aggregate.py results/run-x --format md --per-puzzle > run-x.md
 
 The aggregator emits: top-line counts, breakdown by status,
 breakdown by termination type, win rate by complexity tier (1–10),
-win rate by source kind (with the official-vs-community partition
-the paper relies on), per-source win rate, and a token-usage
+win rate by source kind (with the official-vs-community partition),
+per-source win rate, and a token-usage
 rollup. It is the canonical entry point for reproducing reported
 benchmark numbers from a recorded sweep — drop traces into
 `results/<run-name>/` of a fresh checkout, run the aggregator,
@@ -426,8 +434,11 @@ match the headline table.
 
 `data/yugioh_bench.jsonl` is gitignored and produced locally by
 `setup.sh` from `vendor/puzzles/` (the pinned ProjectIgnis/Puzzles
-clone).  Re-run `./setup.sh --force` to rebuild after a vendor refresh,
-or call `build_benchmark.py` directly for a custom puzzle root:
+clone), which then checks that the build reproduces `data/selection/`
+(the same puzzles in the same order, the same ratings, the same verified
+subset) and stops if it does not.  Re-run `./setup.sh --force` to
+rebuild after a vendor refresh, or call `build_benchmark.py` directly
+for a custom puzzle root:
 
 ```bash
 python src/dataset/build_benchmark.py \
@@ -438,22 +449,6 @@ python src/dataset/build_benchmark.py \
 `--lean` strips Konami card text (joined back locally by
 `src/dataset/enrich.py` from BabelCDB); `--overwrite` is required to
 replace an existing dataset file.
-
-## Citation
-
-If you use yugi-bench in your work, please cite the paper:
-
-```bibtex
-@inproceedings{yugibench2026,
-  title  = {yugi-bench: A Long-Horizon Tool-Use Benchmark and Frontier-Model Capability Analysis},
-  author = {The yugi-bench authors},
-  booktitle = {Advances in Neural Information Processing Systems 39 (NeurIPS 2026) Evaluations and Datasets Track},
-  year   = {2026},
-}
-```
-
-`CITATION.cff` in the repository root is also recognised by GitHub
-and citation-management tools.
 
 ## Roadmap
 
@@ -483,7 +478,7 @@ maintainers and the community puzzle archives:
   [CardScripts](https://github.com/ProjectIgnis/CardScripts) — the
   card database and Lua effect scripts.
 - [ProjectIgnis/Puzzles](https://github.com/ProjectIgnis/Puzzles) —
-  the upstream puzzle archives that the curated 217-puzzle benchmark
+  the upstream puzzle archives that the curated 216-puzzle benchmark
   draws from.
 
 Yu-Gi-Oh! is a trademark of Konami Digital Entertainment Co., Ltd.

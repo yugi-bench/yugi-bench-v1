@@ -16,8 +16,12 @@ solutions/*/raw/
 # Locally-built dataset.  build_benchmark.py produces the lean JSONL
 # from vendor/puzzles/ (ProjectIgnis/Puzzles upstream); build_verified
 # _subset.py filters it; enrich.py joins card_details + prompt back
-# from BabelCDB.  Nothing Konami-derived ships from this repo.  See
-# setup.sh.
+# from BabelCDB.  All three are built by setup.sh and never committed,
+# since they carry Konami-derived content.  What ships is the selection
+# under data/selection/ (instance ids and complexity ratings only; see
+# data/README.md): enough for pick_puzzles / prep-batch / run-batch to
+# enumerate puzzles on a fresh checkout, and the list setup.sh checks
+# its build against.
 /data/yugioh_bench.jsonl
 /data/yugioh_bench_verified.jsonl
 /data/yugioh_bench.enriched.jsonl

@@ -700,69 +700,139 @@ class OCG_QueryInfo(ctypes.Structure):
 # ---------------------------------------------------------------------------
 # Card database
 # ---------------------------------------------------------------------------
+_SCRIPT_INDEX: dict[Path, tuple[dict[str, Path], dict[str, list[str]]]] = {}
+_SCRIPT_INDEX_LOCK = threading.Lock()
+
+
+def _script_index(script_dir: Path) -> tuple[dict[str, Path], dict[str, list[str]]]:
+    """Where each card script lives below ``script_dir``, and which names are ambiguous.
+
+    The scripts sit one level down (``official/``, ``unofficial/``, ``goat/`` and so on). The subdirectories are
+    read in name order, so the result does not depend on how a file system lists them. A name found in more than one
+    subdirectory with different contents is ambiguous: loading it would pick one copy by directory order, so the
+    reader refuses it instead (identical copies are not ambiguous). Built once per directory and cached.
+    """
+    key = script_dir.resolve()
+    with _SCRIPT_INDEX_LOCK:
+        if key in _SCRIPT_INDEX:
+            return _SCRIPT_INDEX[key]
+        found: dict[str, list[Path]] = {}
+        for sub in sorted(
+            d for d in script_dir.iterdir() if d.is_dir() and not d.name.startswith(".")
+        ):
+            for f in sorted(sub.iterdir()):
+                if f.is_file():
+                    found.setdefault(f.name, []).append(f)
+        index: dict[str, Path] = {}
+        ambiguous: dict[str, list[str]] = {}
+        for name, paths in found.items():
+            index[name] = paths[0]
+            if len(paths) > 1 and len({p.read_bytes() for p in paths}) > 1:
+                ambiguous[name] = [str(p.relative_to(script_dir)) for p in paths]
+        _SCRIPT_INDEX[key] = (index, ambiguous)
+        return index, ambiguous
+
+
+class CardDBConflict(RuntimeError):
+    """Two card databases define the same card id differently."""
+
+
 class CardDB:
-    """Reads card data from SQLite .cdb files."""
+    """Reads card data from SQLite .cdb files.
+
+    Every ``*.cdb`` in ``db_dir`` is read in file-name order. A card id may appear in more than one database only if
+    every copy is identical; a conflicting copy raises :class:`CardDBConflict` naming both files, since which one
+    won would otherwise depend on the files' names. A database that cannot be read raises as well, rather than
+    leaving its cards out. Pendulum scales are read from ``lscale``/``rscale`` columns where a database has them;
+    BabelCDB's schema has none (it packs the scales into ``level``), so its cards carry no scale here.
+    """
 
     def __init__(self, db_dir: Path):
         self._cache: dict[int, dict] = {}
         self._setcode_cache: dict[int, list[int]] = {}
+        self._origin: dict[int, Path] = {}
         self._dbs: list[Path] = sorted(db_dir.glob("*.cdb"))
         for db_path in self._dbs:
             try:
                 conn = sqlite3.connect(str(db_path))
-                rows = conn.execute(
-                    "SELECT id, alias, type, level, attribute, race, atk, def, setcode FROM datas"
-                ).fetchall()
-                for row in rows:
-                    card_id = row[0]
-                    setcode_raw = row[8]
-                    setcodes = []
-                    sc = setcode_raw
-                    for _ in range(4):
-                        s = sc & 0xFFFF
-                        if s:
-                            setcodes.append(s)
-                        sc >>= 16
-                    self._cache[card_id] = {
-                        "code": card_id,
-                        "alias": row[1],
-                        "type": row[2],
-                        "level": row[3],
-                        "attribute": row[4],
-                        "race": row[5],
-                        "attack": row[6],
-                        "defense": row[7],
-                    }
-                    self._setcode_cache[card_id] = setcodes
                 try:
-                    rows2 = conn.execute(
-                        "SELECT id, lscale, rscale FROM datas WHERE lscale > 0 OR rscale > 0"
-                    ).fetchall()
-                    for row in rows2:
-                        if row[0] in self._cache:
-                            self._cache[row[0]]["lscale"] = row[1]
-                            self._cache[row[0]]["rscale"] = row[2]
-                except Exception:
-                    pass
-                try:
-                    cols = "id,name,desc," + ",".join(f"str{i}" for i in range(1, 17))
-                    name_rows = conn.execute(f"SELECT {cols} FROM texts").fetchall()
-                    for row in name_rows:
-                        if row[0] not in self._cache:
-                            continue
-                        entry = self._cache[row[0]]
-                        if row[1]:
-                            entry["name"] = row[1]
-                        if row[2]:
-                            entry["desc"] = row[2]
-                        strs = [row[3 + i] or "" for i in range(16)]
-                        if any(strs):
-                            entry["strings"] = strs
-                except Exception:
-                    pass
-                conn.close()
-            except Exception as e:
-                print(f"Warning: could not load {db_path}: {e}", file=sys.stderr)
+                    self._load(conn, db_path)
+                finally:
+                    conn.close()
+            except sqlite3.Error as e:
+                raise RuntimeError(f"could not read card database {db_path}: {e}") from e
+
+    def _load(self, conn: sqlite3.Connection, db_path: Path) -> None:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(datas)")}
+        scales: dict[int, tuple[int, int]] = {}
+        if {"lscale", "rscale"} <= columns:
+            for card_id, lscale, rscale in conn.execute(
+                "SELECT id, lscale, rscale FROM datas WHERE lscale > 0 OR rscale > 0"
+            ):
+                scales[card_id] = (lscale, rscale)
+        cols = "id,name,desc," + ",".join(f"str{i}" for i in range(1, 17))
+        texts = {row[0]: row[1:] for row in conn.execute(f"SELECT {cols} FROM texts")}
+        rows = conn.execute(
+            "SELECT id, alias, type, level, attribute, race, atk, def, setcode FROM datas"
+        ).fetchall()
+        for row in rows:
+            card_id = row[0]
+            setcodes = []
+            sc = row[8]
+            for _ in range(4):
+                s = sc & 0xFFFF
+                if s:
+                    setcodes.append(s)
+                sc >>= 16
+            entry = {
+                "code": card_id,
+                "alias": row[1],
+                "type": row[2],
+                "level": row[3],
+                "attribute": row[4],
+                "race": row[5],
+                "attack": row[6],
+                "defense": row[7],
+            }
+            if card_id in scales:
+                entry["lscale"], entry["rscale"] = scales[card_id]
+            text = texts.get(card_id)
+            if text is not None:
+                if text[0]:
+                    entry["name"] = text[0]
+                if text[1]:
+                    entry["desc"] = text[1]
+                strs = [t or "" for t in text[2:]]
+                if any(strs):
+                    entry["strings"] = strs
+            previous = self._cache.get(card_id)
+            if previous is not None:
+                if previous != entry or self._setcode_cache[card_id] != setcodes:
+                    raise CardDBConflict(
+                        f"card {card_id} is defined differently in "
+                        f"{self._origin[card_id].name} and {db_path.name}"
+                    )
+                continue
+            self._cache[card_id] = entry
+            self._setcode_cache[card_id] = setcodes
+            self._origin[card_id] = db_path
+        # A texts row with no datas row in its own database (a language pack, say) may only repeat the text of a card
+        # an earlier database defines; a different text is a conflict like any other.
+        defined_here = {row[0] for row in rows}
+        for card_id, text in texts.items():
+            if card_id in defined_here or card_id not in self._cache:
+                continue
+            entry = self._cache[card_id]
+            strs = [t or "" for t in text[2:]]
+            if (
+                (text[0] or entry.get("name")) != entry.get("name")
+                or (text[1] or entry.get("desc")) != entry.get("desc")
+                or (any(strs) and strs != entry.get("strings"))
+            ):
+                raise CardDBConflict(
+                    f"the text of card {card_id} differs between "
+                    f"{self._origin[card_id].name} and {db_path.name}"
+                )
 
     def get(self, code: int) -> dict | None:
         return self._cache.get(code)
@@ -1734,6 +1804,10 @@ class OCGEngine:
         self.verbose = verbose
         self.duel = None
         self._log_messages: list[str] = []
+        self._script_errors: list[str] = []
+        # Set when OCG_DuelProcess outlives its timeout: the call is still running on its daemon thread, so no
+        # other call may touch the duel (it would race the core), and destroy() must not free it under that thread.
+        self._hung = False
 
         self._card_reader_cb = None
         self._card_reader_done_cb = None
@@ -1856,7 +1930,7 @@ class OCGEngine:
 
     def _make_script_reader(self):
         engine = self
-        script_subdirs = [d.name for d in engine.script_dir.iterdir() if d.is_dir()]
+        index, ambiguous = _script_index(engine.script_dir)
 
         @OCG_ScriptReader
         def script_reader(payload, duel, name_bytes):
@@ -1866,12 +1940,17 @@ class OCGEngine:
                 content = script_path.read_bytes()
                 engine.lib.OCG_LoadScript(duel, content, len(content), name_bytes)
                 return 1
-            for subdir in script_subdirs:
-                candidate = engine.script_dir / subdir / name
-                if candidate.exists():
-                    content = candidate.read_bytes()
-                    engine.lib.OCG_LoadScript(duel, content, len(content), name_bytes)
-                    return 1
+            if name in ambiguous:
+                # A callback cannot raise into the engine; process() raises on the next call.
+                engine._script_errors.append(
+                    f"script {name} exists with different contents in {', '.join(ambiguous[name])}"
+                )
+                return 0
+            candidate = index.get(name)
+            if candidate is not None:
+                content = candidate.read_bytes()
+                engine.lib.OCG_LoadScript(duel, content, len(content), name_bytes)
+                return 1
             return 0
 
         self._script_reader_cb = script_reader
@@ -1891,7 +1970,15 @@ class OCGEngine:
         self._log_handler_cb = log_handler
         return log_handler
 
+    def _alive(self) -> None:
+        if self._hung:
+            raise RuntimeError(
+                "this engine's duel hung in OCG_DuelProcess and is still running on another thread; "
+                "create a new OCGEngine"
+            )
+
     def create_duel(self, flags: int = 0, lp0: int = 8000, lp1: int = 8000):
+        self._alive()
         opts = OCG_DuelOptions()
         opts.seed0 = 1
         opts.seed1 = 1
@@ -1916,11 +2003,13 @@ class OCGEngine:
             raise RuntimeError(f"OCG_CreateDuel failed with status {result}")
         self.duel = duel_ptr
         self._log_messages = []
+        self._script_errors = []
 
         self._load_script("constant.lua")
         self._load_script("utility.lua")
 
     def _load_script(self, name: str):
+        self._alive()
         path = self.script_dir / name
         if not path.exists():
             raise FileNotFoundError(f"Script not found: {path}")
@@ -1931,6 +2020,7 @@ class OCGEngine:
             raise RuntimeError(f"Failed to load script: {name}")
 
     def load_puzzle_script(self, lua_text: str, name: str = "puzzle.lua"):
+        self._alive()
         content = lua_text.encode("utf-8")
         name_bytes = name.encode("utf-8")
         result = self.lib.OCG_LoadScript(self.duel, content, len(content), name_bytes)
@@ -1938,6 +2028,7 @@ class OCGEngine:
             raise RuntimeError("Failed to load puzzle script")
 
     def start_duel(self):
+        self._alive()
         self.lib.OCG_StartDuel(self.duel)
 
     def process(self, timeout: float = 10.0) -> int:
@@ -1952,16 +2043,25 @@ class OCGEngine:
             except Exception as e:
                 exc[0] = e
 
+        self._alive()
+        if self._script_errors:
+            raise RuntimeError("ambiguous card script: " + "; ".join(self._script_errors))
         t = threading.Thread(target=_run, daemon=True)
         t.start()
         t.join(timeout=timeout)
         if t.is_alive():
-            raise TimeoutError(f"OCG_DuelProcess hung (>{timeout}s)")
+            self._hung = True
+            raise TimeoutError(
+                f"OCG_DuelProcess hung (>{timeout}s); this engine is no longer usable"
+            )
         if exc[0]:
             raise exc[0]
+        if self._script_errors:
+            raise RuntimeError("ambiguous card script: " + "; ".join(self._script_errors))
         return result[0]
 
     def get_message(self) -> bytes:
+        self._alive()
         length = ctypes.c_uint32()
         ptr = self.lib.OCG_DuelGetMessage(self.duel, ctypes.byref(length))
         if length.value == 0 or not ptr:
@@ -1969,14 +2069,17 @@ class OCGEngine:
         return ctypes.string_at(ptr, length.value)
 
     def set_response_int(self, value: int):
+        self._alive()
         buf = struct.pack("<i", value)
         self.lib.OCG_DuelSetResponse(self.duel, buf, len(buf))
 
     def set_response_long(self, value: int):
+        self._alive()
         buf = struct.pack("<q", value)
         self.lib.OCG_DuelSetResponse(self.duel, buf, len(buf))
 
     def set_response_bytes(self, data: bytes):
+        self._alive()
         self.lib.OCG_DuelSetResponse(self.duel, data, len(data))
 
     # --- Query API ---
@@ -1985,11 +2088,13 @@ class OCGEngine:
     # before returning.
 
     def query_count(self, team: int, loc: int) -> int:
+        self._alive()
         return int(self.lib.OCG_DuelQueryCount(self.duel, team, loc))
 
     def query_card_raw(
         self, con: int, loc: int, seq: int, flags: int, overlay_seq: int = 0
     ) -> bytes:
+        self._alive()
         info = OCG_QueryInfo(flags=flags, con=con, loc=loc, seq=seq, overlay_seq=overlay_seq)
         length = ctypes.c_uint32(0)
         ptr = self.lib.OCG_DuelQuery(self.duel, ctypes.byref(length), ctypes.byref(info))
@@ -2007,6 +2112,7 @@ class OCGEngine:
         return parsed or None
 
     def query_location_raw(self, con: int, loc: int, flags: int) -> bytes:
+        self._alive()
         info = OCG_QueryInfo(flags=flags, con=con, loc=loc, seq=0, overlay_seq=0)
         length = ctypes.c_uint32(0)
         ptr = self.lib.OCG_DuelQueryLocation(self.duel, ctypes.byref(length), ctypes.byref(info))
@@ -2021,6 +2127,7 @@ class OCGEngine:
         return _parse_query_location_response(raw)
 
     def query_field_raw(self) -> bytes:
+        self._alive()
         length = ctypes.c_uint32(0)
         ptr = self.lib.OCG_DuelQueryField(self.duel, ctypes.byref(length))
         if not ptr or length.value == 0:
@@ -2056,6 +2163,10 @@ class OCGEngine:
         }
 
     def destroy(self):
+        if self._hung:
+            # The hung call still holds the duel; freeing it would pull memory from under that thread. Leak it.
+            self.duel = None
+            return
         if self.duel:
             self.lib.OCG_DestroyDuel(self.duel)
             self.duel = None

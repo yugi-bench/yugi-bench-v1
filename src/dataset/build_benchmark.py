@@ -687,6 +687,17 @@ EXCLUDED_PUZZLES: set[str] = {
 }
 
 
+# Upstream bundle entries that are not puzzles at all.  The ProjectIgnis
+# Puzzles archive ships an interactive puzzle-*authoring* utility
+# ("Puzzle Creator.lua") alongside the puzzles; a naive scrape ingests it
+# as a task, but it has no win condition and produces no engine decisions
+# — every evaluation run against it yields zero engine events.  Excluded
+# so the benchmark counts only genuine solve tasks.
+NON_PUZZLE_ENTRIES: set[str] = {
+    "yugioh_puzzle_e9042861",  # ProjectIgnis "Puzzle Creator.lua" authoring tool
+}
+
+
 def _first_existing(*candidates: Path) -> Path:
     for c in candidates:
         if c.exists():
@@ -787,8 +798,7 @@ def main() -> int:
         "(card_details, prompt) from the JSONL.  The "
         "released dataset uses --lean; the runner "
         "rebuilds the omitted fields locally from the "
-        "BabelCDB clone via src/dataset/enrich.py.  See "
-        "the appendix of the paper for the rationale.",
+        "BabelCDB clone via src/dataset/enrich.py.",
     )
     args = ap.parse_args()
 
@@ -841,7 +851,7 @@ def main() -> int:
 
     # Process each puzzle
     dataset = []
-    skipped = {"rush": 0, "tutorial": 0, "engine_bug": 0}
+    skipped = {"rush": 0, "tutorial": 0, "engine_bug": 0, "non_puzzle": 0}
     counts = {"with_gold": 0, "without_gold": 0}
 
     for lua_path in lua_files:
@@ -888,18 +898,28 @@ def main() -> int:
 
         solution_steps = merge_continuation_lines(solution) if solution else []
 
-        # Stable ID from file path hash
+        # Stable ID from file path hash.  The id names the file, not its
+        # content, so script_sha256 (the SHA-256 of the script's bytes as
+        # pinned) records the content: a changed script at the same path
+        # keeps its id and changes its script_sha256.
         rel_path = str(lua_path.relative_to(puzzle_root))
         path_hash = hashlib.sha256(rel_path.encode()).hexdigest()[:8]
         instance_id = f"yugioh_puzzle_{path_hash}"
+        script_sha256 = hashlib.sha256(lua_path.read_bytes()).hexdigest()
 
         if instance_id in EXCLUDED_PUZZLES:
             skipped["engine_bug"] += 1
             print(f"  skipped (engine-bug exclusion): {instance_id}  {rel_path}", file=sys.stderr)
             continue
 
+        if instance_id in NON_PUZZLE_ENTRIES:
+            skipped["non_puzzle"] += 1
+            print(f"  skipped (not a puzzle): {instance_id}  {rel_path}", file=sys.stderr)
+            continue
+
         instance = {
             "instance_id": instance_id,
+            "script_sha256": script_sha256,
             "system_prompt": SYSTEM_PROMPT,
             "game_state": game_state,
             "gold_solution": solution,  # may be None for unsolved puzzles
@@ -923,8 +943,7 @@ def main() -> int:
         # Konami-derived bulk text fields (card_details + the rendered
         # prompt that embeds card_details) are included only when --lean
         # is OFF.  The released dataset uses --lean; src/dataset/enrich.py
-        # rebuilds them locally from BabelCDB at install time.  See the
-        # paper's appendix for the rationale.
+        # rebuilds them locally from BabelCDB at install time.
         if not args.lean:
             instance["card_details"] = card_details
             instance["prompt"] = prompt

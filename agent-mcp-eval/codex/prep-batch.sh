@@ -10,17 +10,19 @@
 #   ./prep-batch.sh --count 5  --strategy verified-easy
 #   ./prep-batch.sh --strategy list:yugioh_puzzle_42ffb7a8,yugioh_puzzle_044c693a
 #
-# Strategies (operate on full 217 by default; --strategy verified-* opts in
+# Strategies (operate on full 216 by default; --strategy verified-* opts in
 # to the 133-puzzle Konami-gold subset):
 #   easy            verified puzzles first (easiest -> hardest), then
 #                   non-verified (easiest -> hardest), tie-break by id;
 #                   take first --count                                      (default)
-#   random          random sample of the full 217
-#   all             every puzzle in the full 217 in easy-order (ignores --count)
+#   random          random sample of the full 216
+#   all             every puzzle in the full 216 in easy-order (ignores --count)
 #   verified-easy   sort the 133 verified-subset puzzles by complexity
 #                   ascending, take the first --count                       (opt-in)
 #   verified        random sample of the 133 verified-subset                (opt-in)
 #   list:ID,ID,...  explicit comma-separated puzzle_id list                 (count = len(list))
+#   list@PATH       same, ids read from a file (one per line and/or comma-separated,
+#                   #-comments ok) — for lists too long to paste           (count = len(list))
 #
 # Common flags forwarded to codex/prep-session.sh:
 #   --max-tool-calls N      tool budget per session       (default 500)
@@ -54,8 +56,12 @@ done
 # Resolve repo root (this script at agent-mcp-eval/codex/prep-batch.sh, so ../../..)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# The built dataset (setup.sh) if present, else the selection the repository ships; picking needs only the
+# instance ids and complexity ratings that both carry.
 DATASET="$REPO_ROOT/data/yugioh_bench.jsonl"
+[ -f "$DATASET" ] || DATASET="$REPO_ROOT/data/selection/yugioh_bench.jsonl"
 VERIFIED="$REPO_ROOT/data/yugioh_bench_verified.jsonl"
+[ -f "$VERIFIED" ] || VERIFIED="$REPO_ROOT/data/selection/yugioh_bench_verified.jsonl"
 PICK_PUZZLES="$SCRIPT_DIR/../_lib/pick_puzzles.py"
 PREP="$SCRIPT_DIR/prep-session.sh"
 

@@ -5,17 +5,22 @@ Reads the strategy, count, dataset paths from argv; prints one
 selected puzzle id per line on stdout.  Errors go to stderr.
 
 Strategies:
-  - easy            (default) sort full 217-puzzle dataset with verified
+  - easy            (default) sort full 216-puzzle dataset with verified
                     puzzles first (easiest -> hardest), then non-verified
                     (easiest -> hardest); tie-break by puzzle hash.  Take
                     first N.
-  - random          random sample of full 217
-  - all             every puzzle in the full 217 in the same easy-order
+  - random          random sample of full 216
+  - all             every puzzle in the full 216 in the same easy-order
                     (ignores N)
   - verified-easy   sort verified subset by complexity ascending,
                     take first N (opt-in: Konami-gold puzzles only)
   - verified        random sample of verified subset (opt-in)
   - list:ID,ID,...  explicit comma-separated list (count = len)
+  - list@PATH       same, but ids read from a file (one per line and/or
+                    comma-separated; blank lines and #-comments ignored).
+                    For lists too long to paste — e.g. the not-yet-won
+                    set a repeat sweep needs for pass@2, which
+                    pass-at-k.py --emit-todo writes.
 
 Invocation:
     python3 _lib/pick_puzzles.py <strategy> <count> <dataset> <verified> <repo_root>
@@ -58,8 +63,21 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             return 99
 
-    if strategy.startswith("list:"):
-        ids = [s.strip() for s in strategy[5:].split(",") if s.strip()]
+    if strategy.startswith("list:") or strategy.startswith("list@"):
+        if strategy.startswith("list@"):
+            src = Path(strategy[5:]).expanduser()
+            if not src.is_file():
+                print(f"ERROR: list file not found: {src}", file=sys.stderr)
+                return 1
+            raw = "\n".join(ln.split("#", 1)[0] for ln in src.read_text().splitlines()).replace(
+                ",", "\n"
+            )
+        else:
+            raw = strategy[5:].replace(",", "\n")
+        ids = [s.strip() for s in raw.split("\n") if s.strip()]
+        if not ids:
+            print(f"ERROR: no puzzle ids in '{strategy}'", file=sys.stderr)
+            return 1
         for iid in ids:
             if iid not in ds_by_id:
                 print(f"ERROR: '{iid}' not in dataset", file=sys.stderr)
@@ -109,7 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         print(
             f"ERROR: unknown strategy '{strategy}' "
-            "(try easy / random / verified-easy / verified / list:ID,ID,...)",
+            "(try easy / random / all / verified-easy / verified / "
+            "list:ID,ID,... / list@FILE)",
             file=sys.stderr,
         )
         return 1

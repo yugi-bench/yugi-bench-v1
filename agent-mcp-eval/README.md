@@ -12,8 +12,10 @@ agent-mcp-eval/
 ├── build-image.sh                     (shared infra: build the engine image)
 ├── Dockerfile           (shared infra: clones + compiles libocgcore)
 ├── aggregate-results.py               (shared, agent-agnostic outcome reader)
+├── pass-at-k.py                       (shared: score pass@k across repeated sweeps)
 ├── _lib/                              (shared helpers, called by per-agent scripts)
 │   ├── pick_puzzles.py                (puzzle selection by strategy)
+│   ├── run_stamp.py                   (run identity — keeps repeat sweeps independent)
 │   └── run_batch_core.py              (idempotent workspace driver)
 ├── codex/                             (codex variant — see codex/README.md)
 │   ├── README.md
@@ -21,6 +23,7 @@ agent-mcp-eval/
 │   ├── prep-batch.sh                  (prep N workspaces by strategy)
 │   ├── exec-launcher.sh               (per-workspace template)
 │   ├── run-batch.py                   (auto-driven loop, idempotent)
+│   ├── run-sweep.sh                   (one-command sweep: run + copy to share)
 │   └── restrictions.toml.template
 └── claude/                            (Claude Code variant — see claude/README.md)
     ├── README.md
@@ -74,7 +77,7 @@ The two agent variants are operationally identical — only the entry-
 point paths differ. Replace `<agent>` with `codex` or `claude`.
 
 ```bash
-# 1. Prep a batch of N workspaces (default strategy = `easy`, full 217).
+# 1. Prep a batch of N workspaces (default strategy = `easy`, full 216).
 ./agent-mcp-eval/<agent>/prep-batch.sh --count 10
 
 # 2a. Manual flow.  Open one terminal per session.
@@ -92,7 +95,7 @@ bash <ws>/run-<agent>-exec.sh
 ./agent-mcp-eval/aggregate-results.py
 ```
 
-Strategies for `prep-batch.sh` (operate on the full 217-puzzle dataset
+Strategies for `prep-batch.sh` (operate on the full 216-puzzle dataset
 by default; `--strategy verified-*` opts in to the 133-puzzle Konami-
 gold subset):
 
@@ -101,29 +104,95 @@ gold subset):
   Take the first N. Verified-first matches "do the puzzles with a
   Konami-shipped gold solution first" so capability is benchmarked
   on ground-truth-known items before the rest.
-- `random` — random sample of the full 217.
-- `all` — every puzzle in the full 217 in the same easy-order (ignores `--count`).
+- `random` — random sample of the full 216.
+- `all` — every puzzle in the full 216 in the same easy-order (ignores `--count`).
 - `verified-easy` — sort the 133 verified-subset puzzles by complexity
   ascending, take the first N. Use when you want only puzzles with
   Konami-shipped gold solutions.
 - `verified` — random sample of the 133 verified subset.
 - `list:ID,ID,...` — explicit comma-separated puzzle list.
+- `list@FILE` — the same list read from a file (one id per line and/or
+  comma-separated, `#`-comments ignored), for lists too long to paste.
+  `pass-at-k.py --emit-todo` writes one.
 
-Workspaces land under `~/yugi-bench-runs/`. Codex workspaces are
-suffixed `-codex`; claude workspaces have no suffix.
+Workspaces land under `~/yugi-bench-runs/<agent>/<puzzle_id>/` (stable
+hierarchical layout — no timestamp; re-running prep is idempotent and
+skips already-prepared workspaces unless `--overwrite` is passed).
+Per-puzzle result JSONLs land separately under
+`~/yugi-bench-results/<agent>/<puzzle_id>.jsonl` so workspaces stay
+scratch (recreatable on demand by prep-session.sh) and the durable
+record is independent of workspace lifetime. Override either default
+via `--runs-root` and `--results-root` on prep + run-batch.
+
+Legacy timestamped workspaces (`<runs_root>/<puzzle_id>-<ts>{,-codex}`)
+are still auto-discovered for backwards-compat replay of older sweeps.
 
 ## Idempotency + mixed-mode safety
 
 `run-batch.py` (per agent) walks every workspace under the runs root,
 filters to its agent, and runs each pending one. **Pending vs done is
-determined by whether `results/<id>.jsonl` contains an `outcome`
-event** — that's identical regardless of how the puzzle finished
-(manual paste, auto-driven exec, or any mix). Re-running is a no-op
-for completed workspaces; partial runs get retried.
+determined by whether the per-puzzle results JSONL contains an
+`outcome` event** — that's identical regardless of how the puzzle
+finished (manual paste, auto-driven exec, or any mix). Re-running is a
+no-op for completed workspaces; partial runs get retried.
 
 This means you can freely interleave manual and auto-driven sessions:
 play a few by hand, then run the script for the rest — the final
 state is identical to running the script alone.
+
+## Repeating a sweep: pass@k
+
+One sweep is one sample per puzzle, so its win rate is pass@1 measured
+once. Sampling the benchmark again is what turns that into pass@k — and
+the idempotency above is precisely what would break it, since a second
+sweep pointed at the first one's results tree would skip every puzzle
+and hand back the first run's answers.
+
+Name each sweep instead. `--run-label` moves the workspaces, the results
+tree and the share destination under that label, and stamps the results
+tree with `_RUN.json`:
+
+```bash
+bash agent-mcp-eval/codex/run-sweep.sh --run-label run2
+```
+
+Re-running the same label resumes that sweep (still idempotent, still
+crash- and quota-pause-safe). Pointing a label at a tree belonging to
+another run — or at an unstamped tree that already holds outcomes — is a
+hard error rather than a silent merge, and swapping models mid-run is
+refused for the same reason.
+
+Score across sweeps:
+
+```bash
+./agent-mcp-eval/pass-at-k.py \
+    --tree ~/yugi-bench-results/codex \
+    --tree ~/yugi-bench-results-run2/codex
+```
+
+It reports each sweep's pass@1, their spread, **union@n** (won by at
+least one sweep — exact), and the unbiased **pass@k** estimator of Chen
+et al. 2021 over the puzzles that have `n >= k` samples, stating that
+coverage rather than implying the whole benchmark.
+
+**A full second sweep is usually not needed.** A puzzle already won in
+sweep 1 is in the union whatever sweep 2 does with it, so re-attempting
+only the puzzles sweep 1 did *not* win yields exactly the same union@2 —
+at a fraction of the cost, and the fraction is the interesting half of
+the benchmark:
+
+```bash
+./agent-mcp-eval/pass-at-k.py --tree ~/yugi-bench-results/codex \
+    --emit-todo ~/run2-todo.txt
+bash agent-mcp-eval/codex/run-sweep.sh --run-label run2 \
+    --strategy list@$HOME/run2-todo.txt
+```
+
+What that route cannot give you is the unbiased pass@k over the whole
+benchmark (the already-won puzzles end up with one sample, not two), a
+second independent pass@1, or any measure of run-to-run variance. Take
+the full re-sweep when those are the point; take the complement when the
+headline union@2 is.
 
 ## Run-batch flags
 
@@ -133,7 +202,12 @@ unattended overnight runs on a single OAuth window.
 
 ```
 --concurrency N                max parallel sessions (default 1 = sequential)
---per-session-timeout-seconds  wallclock cap per session (default 1800s = 30min)
+--per-session-timeout-seconds  wallclock cap per session (default 0 = no timeout —
+                               only restrictions are context window and the
+                               pre-flight-gated subscription quota; historic
+                               1800-3600s default was killing legitimate puzzles)
+--results-root DIR             where per-puzzle JSONLs land
+                               (default ~/yugi-bench-results)
 --rate-limit-pause-seconds     cap on pause duration (default 3600s = 1h)
 --max-rate-limit-retries       bail after N consecutive 429s without a success
                                in between (default 5 = ~5h before giving up)
@@ -166,7 +240,7 @@ chain produces.  Examples:
     --concurrency 3
 
 # Process the first 20 pending workspaces, 4 in parallel — useful for
-# a smoke run before scaling up to the full 217:
+# a smoke run before scaling up to the full 216:
 ./agent-mcp-eval/codex/run-batch.py --limit 20 --concurrency 4
 
 # Resume a long-running batch — skip what you already did:
@@ -223,7 +297,7 @@ For an unattended overnight run on a single OAuth window:
 ./agent-mcp-eval/codex/run-batch.py
 
 # Faster: 4 parallel sessions.  Quota burns 4× faster too — if you have
-# the 5h headroom, this finishes a 217-puzzle batch in ~25% of the time.
+# the 5h headroom, this finishes a 216-puzzle batch in ~25% of the time.
 ./agent-mcp-eval/codex/run-batch.py --concurrency 4
 
 # Most aggressive — no headroom for interactive sessions while it runs.

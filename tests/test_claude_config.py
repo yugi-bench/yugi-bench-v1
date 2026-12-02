@@ -35,6 +35,8 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _PREP = _REPO_ROOT / "agent-mcp-eval" / "claude" / "prep-session.sh"
 _DATASET = _REPO_ROOT / "data" / "yugioh_bench.jsonl"
+if not _DATASET.exists():  # the shipped selection, as prep-session.sh falls back to it
+    _DATASET = _REPO_ROOT / "data" / "selection" / "yugioh_bench.jsonl"
 
 
 def _stub_docker(tmp_path: Path) -> Path:
@@ -61,19 +63,30 @@ def _first_puzzle_id() -> str:
 
 
 @pytest.fixture(scope="module")
-def workspace(tmp_path_factory) -> Path:
+def _prep_context(tmp_path_factory):
+    """Run prep once per module; return (workspace, results_dir, puzzle).
+
+    New hierarchical layout: <runs_root>/claude/<puzzle_id>/ for the
+    per-puzzle workspace, plus <runs_root>/claude/.claude/ for the
+    SHARED settings.json (per-workspace .claude symlinks to it).
+    """
     if not _PREP.exists():
         pytest.skip(f"prep-session.sh missing at {_PREP}")
     if not _DATASET.exists():
         pytest.skip(f"dataset missing at {_DATASET}")
 
     runs_root = tmp_path_factory.mktemp("yugi-claude-runs")
+    results_root = tmp_path_factory.mktemp("yugi-claude-results")
     stub = _stub_docker(tmp_path_factory.mktemp("stub"))
     puzzle = _first_puzzle_id()
 
     env = os.environ.copy()
     env["DOCKER"] = str(stub)
     env["YUGI_RUNS_ROOT"] = str(runs_root)
+    env["YUGI_RESULTS_ROOT"] = str(results_root)
+    # Required since 2026-08-11 -- prep refuses to guess either.
+    env["CLAUDE_MODEL"] = "claude-opus-4-8[1m]"
+    env["CLAUDE_EFFORT"] = "xhigh"
 
     proc = subprocess.run(
         ["bash", str(_PREP), puzzle],
@@ -88,9 +101,22 @@ def workspace(tmp_path_factory) -> Path:
         f"stderr: {proc.stderr[:500]}"
     )
 
-    workspaces = [w for w in runs_root.iterdir() if w.is_dir()]
+    agent_dir = runs_root / "claude"
+    workspaces = [w for w in agent_dir.iterdir() if w.is_dir() and not w.name.startswith(".")]
     assert len(workspaces) == 1, f"expected exactly one workspace, got {workspaces}"
-    return workspaces[0]
+    return workspaces[0], results_root / "claude", puzzle
+
+
+@pytest.fixture(scope="module")
+def workspace(_prep_context) -> Path:
+    return _prep_context[0]
+
+
+@pytest.fixture(scope="module")
+def results_dir(_prep_context) -> Path:
+    """The SHARED results dir the MCP container bind-mounts (same for
+    every puzzle in the sweep)."""
+    return _prep_context[1]
 
 
 @pytest.fixture(scope="module")
@@ -266,6 +292,8 @@ def test_oauth_token_baked_when_present(tmp_path_factory):
     env["DOCKER"] = str(stub)
     env["YUGI_RUNS_ROOT"] = str(runs_root)
     env["CLAUDE_CODE_OAUTH_TOKEN"] = "sentinel-oauth-token-12345"
+    env["CLAUDE_MODEL"] = "claude-opus-4-8[1m]"
+    env["CLAUDE_EFFORT"] = "xhigh"
     proc = subprocess.run(
         ["bash", str(_PREP), puzzle],
         capture_output=True,
@@ -274,7 +302,8 @@ def test_oauth_token_baked_when_present(tmp_path_factory):
         timeout=60,
     )
     assert proc.returncode == 0
-    workspaces = [w for w in runs_root.iterdir() if w.is_dir()]
+    agent_dir = runs_root / "claude"
+    workspaces = [w for w in agent_dir.iterdir() if w.is_dir() and not w.name.startswith(".")]
     assert len(workspaces) == 1
     ws = workspaces[0]
     settings_with_oauth = json.loads((ws / ".claude" / "settings.json").read_text())
@@ -315,9 +344,11 @@ def test_mcp_uses_network_none(mcp_config: dict):
     assert "none" in args
 
 
-def test_mcp_results_bind_mount(mcp_config: dict, workspace: Path):
-    """Per-puzzle JSONL log lands in workspace/results/ via bind
-    mount."""
+def test_mcp_results_bind_mount(mcp_config: dict, results_dir: Path):
+    """Per-puzzle JSONL log lands in the SHARED results dir via bind
+    mount.  The dir is the same for every puzzle in the sweep
+    ($RESULTS_ROOT/claude/); multiple concurrent containers write
+    distinct <puzzle_id>.jsonl filenames into it — no conflict."""
     args = mcp_config["mcpServers"]["yugi-bench"]["args"]
-    bind = f"{workspace}/results:/work/results"
-    assert bind in args
+    bind = f"{results_dir}:/work/results"
+    assert bind in args, f"expected bind-mount {bind!r} in args, got: {args}"

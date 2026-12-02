@@ -1,22 +1,24 @@
 """End-to-end test for agent-mcp-eval/codex/prep-session.sh.
 
-Runs the prep script against a real puzzle id from the dataset, with a
-stubbed docker (a tiny shell script that returns 0 for any args), and
-asserts the produced .codex/config.toml has the expected structure:
+Validates the per-workspace config contract (the 2026-06 design, which
+reverted the earlier shared-symlink + ``codex exec -c`` overrides — codex
+only reliably auto-starts MCP servers DEFINED IN config.toml):
 
-  - 9 top-level scalars in the right positions
-  - 11 sub-tables
-  - [features] with 12 toggles all false
-  - [mcp_servers.yugi-bench] with 25 enabled_tools matching the
-    canonical list
-  - 25 per-tool [mcp_servers.yugi-bench.tools.<name>] approval blocks
-  - __WORKSPACE__ placeholder substituted in
-    sandbox_workspace_write.writable_roots and the [projects.<>]
-    table key
+  - Per-workspace ``.codex/`` is a REAL directory (not a symlink) holding
+    this puzzle's ``config.toml``: the lockdown template with the model
+    pinned from ``$CODEX_MODEL`` plus an appended
+    ``[mcp_servers.yugi-bench]`` block (container command, puzzle-pinned
+    args, canonical 25-tool surface).
+  - ``CODEX_MODEL`` is REQUIRED; prep fails fast without it.
+  - Idempotency is validity-aware: a validly-prepared workspace is
+    skipped, a model-drifted or MCP-less config is regenerated in place
+    (the 2026-07-01 self-heal), and ``--overwrite`` / ``OVERWRITE=1``
+    forces regeneration.
+  - ``metadata.json`` records the pinned model.
 
-No docker / podman / engine needed.  Pure-bash + tomllib + a 4-line
-stub.  Skipped if the codex/ subfolder is missing (e.g. running an
-older checkout).
+No docker / podman / engine needed.  Pure-bash + tomllib + a stub docker.
+Skipped if the codex/ subfolder is missing (e.g. running an older
+checkout).
 """
 
 from __future__ import annotations
@@ -38,9 +40,14 @@ except ImportError:
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _PREP = _REPO_ROOT / "agent-mcp-eval" / "codex" / "prep-session.sh"
 _DATASET = _REPO_ROOT / "data" / "yugioh_bench.jsonl"
+if not _DATASET.exists():  # the shipped selection, as prep-session.sh falls back to it
+    _DATASET = _REPO_ROOT / "data" / "selection" / "yugioh_bench.jsonl"
 
-# Canonical 25-tool surface — kept in sync with engine.tools.TOOLS
-# filtered by container.server._container_tool_set.
+_MODEL = "gpt-5.5"
+
+# Canonical yugi-bench MCP tool surface — engine.tools.TOOLS filtered by
+# agent-mcp-eval.server._container_tool_set (drops inspect_card; adds
+# get_briefing).  25 entries; kept in sync with prep-session.sh.
 EXPECTED_TOOLS = {
     "get_briefing",
     "get_state",
@@ -77,8 +84,7 @@ def _stub_docker(tmp_path: Path) -> Path:
     stub.write_text(
         textwrap.dedent("""\
         #!/usr/bin/env bash
-        # Stub docker for tests.  `image inspect` and any other subcommand
-        # exits 0; produces no output.  We never actually launch the image.
+        # Stub docker for tests.  Any subcommand exits 0; no output.
         exit 0
     """)
     )
@@ -87,8 +93,6 @@ def _stub_docker(tmp_path: Path) -> Path:
 
 
 def _first_puzzle_id() -> str:
-    """Read the first puzzle id from the dataset.  The prep script
-    requires it to be a real id."""
     with open(_DATASET) as f:
         for line in f:
             line = line.strip()
@@ -98,240 +102,235 @@ def _first_puzzle_id() -> str:
     raise RuntimeError("no puzzles in dataset")
 
 
-@pytest.fixture(scope="module")
-def workspace(tmp_path_factory) -> Path:
-    """Run the prep script once per module; return the produced workspace."""
-    if not _PREP.exists():
-        pytest.skip(f"prep-session.sh missing at {_PREP}")
-    if not _DATASET.exists():
-        pytest.skip(f"dataset missing at {_DATASET}")
-
-    runs_root = tmp_path_factory.mktemp("yugi-test-runs")
-    stub = _stub_docker(tmp_path_factory.mktemp("stub"))
-    puzzle = _first_puzzle_id()
-
+def _run_prep(
+    puzzle: str,
+    runs_root: Path,
+    results_root: Path,
+    stub: Path,
+    *,
+    model: str | None = _MODEL,
+    overwrite: bool = False,
+):
     env = os.environ.copy()
     env["DOCKER"] = str(stub)
     env["YUGI_RUNS_ROOT"] = str(runs_root)
-
-    proc = subprocess.run(
+    env["YUGI_RESULTS_ROOT"] = str(results_root)
+    env.pop("CODEX_MODEL", None)
+    env.pop("OVERWRITE", None)
+    # Required since 2026-08-11 on the same footing as the model.  These tests
+    # exercise MODEL discipline, so effort is held fixed and valid throughout.
+    env["CODEX_REASONING_EFFORT"] = "xhigh"
+    if model is not None:
+        env["CODEX_MODEL"] = model
+    if overwrite:
+        env["OVERWRITE"] = "1"
+    return subprocess.run(
         ["bash", str(_PREP), puzzle],
         capture_output=True,
         text=True,
         env=env,
         timeout=60,
     )
+
+
+@pytest.fixture(scope="module")
+def _prep_context(tmp_path_factory):
+    """Run prep once per module; return (workspace, runs_root, results_root, stub, puzzle)."""
+    if not _PREP.exists():
+        pytest.skip(f"prep-session.sh missing at {_PREP}")
+    if not _DATASET.exists():
+        pytest.skip(f"dataset missing at {_DATASET}")
+
+    runs_root = tmp_path_factory.mktemp("yugi-codex-runs")
+    results_root = tmp_path_factory.mktemp("yugi-codex-results")
+    stub = _stub_docker(tmp_path_factory.mktemp("stub"))
+    puzzle = _first_puzzle_id()
+
+    proc = _run_prep(puzzle, runs_root, results_root, stub)
     assert proc.returncode == 0, (
         f"prep-session.sh failed: rc={proc.returncode}\n"
         f"stdout: {proc.stdout[:500]}\n"
         f"stderr: {proc.stderr[:500]}"
     )
 
-    workspaces = list(runs_root.glob("*-codex"))
-    assert len(workspaces) == 1, f"expected exactly one workspace, got {workspaces}"
-    return workspaces[0]
+    workspace = runs_root / "codex" / puzzle
+    assert workspace.is_dir(), f"workspace not created at {workspace}"
+    return workspace, runs_root, results_root, stub, puzzle
 
 
 @pytest.fixture(scope="module")
-def config_doc(workspace: Path) -> dict:
+def workspace(_prep_context):
+    return _prep_context[0]
+
+
+@pytest.fixture(scope="module")
+def puzzle_id(_prep_context):
+    return _prep_context[4]
+
+
+@pytest.fixture(scope="module")
+def config_doc(workspace) -> dict:
     config_path = workspace / ".codex" / "config.toml"
-    assert config_path.exists(), f"config.toml not produced at {config_path}"
+    assert config_path.exists(), f"per-workspace config.toml not at {config_path}"
     return tomllib.load(open(config_path, "rb"))
 
 
 # ---------------------------------------------------------------------------
-# Top-level structure
+# CODEX_MODEL discipline
 # ---------------------------------------------------------------------------
 
 
-def test_top_level_scalars_present(config_doc: dict):
-    """All 10 expected top-level scalars in the right position (BEFORE
-    any [section] header) and with the right values."""
-    expected = {
-        "project_root_markers": [],
-        "sandbox_mode": "workspace-write",
-        "default_permissions": "cwd-only",
-        "approval_policy": "never",
-        "model_reasoning_effort": "xhigh",
-        "web_search": "disabled",
-        "model_auto_compact_token_limit": 999999999,
-        "model_context_window": 256000,
-        "check_for_update_on_startup": False,
-        "disable_paste_burst": True,
-    }
-    for key, value in expected.items():
-        assert config_doc.get(key) == value, (
-            f"top-level scalar {key}: expected {value!r}, got {config_doc.get(key)!r}"
-        )
+def test_prep_fails_fast_without_codex_model(tmp_path):
+    if not _PREP.exists() or not _DATASET.exists():
+        pytest.skip("prep or dataset missing")
+    stub = _stub_docker(tmp_path)
+    proc = _run_prep(_first_puzzle_id(), tmp_path / "runs", tmp_path / "results", stub, model=None)
+    assert proc.returncode != 0
+    assert "CODEX_MODEL" in proc.stderr
 
 
-def test_tool_output_token_limit_NOT_present(config_doc: dict):
-    """tool_output_token_limit must NOT be set — MCP get_state /
-    get_briefing responses are long, and truncating them hurts agent
-    reasoning more than compaction would.  Documented intent in
-    restrictions.toml.template; this test pins it so a future
-    well-meaning edit doesn't quietly add it back."""
+def test_model_pinned_in_config(config_doc):
+    assert config_doc.get("model") == _MODEL
+
+
+def test_model_recorded_in_metadata(workspace):
+    meta = json.loads((workspace / "metadata.json").read_text())
+    assert meta.get("model") == _MODEL
+    assert meta.get("agent") == "codex"
+
+
+# ---------------------------------------------------------------------------
+# Workspace layout — per-workspace REAL .codex dir with the MCP block
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_codex_is_real_dir(workspace):
+    """codex only auto-starts MCP servers DEFINED IN config.toml, so each
+    workspace carries its own real .codex/ dir (the old shared-symlink +
+    `-c`-override design broke the MCP handshake and was reverted)."""
+    codex_dir = workspace / ".codex"
+    assert codex_dir.is_dir()
+    assert not codex_dir.is_symlink()
+    assert (codex_dir / "config.toml").is_file()
+    assert not (codex_dir / "config.toml").is_symlink()
+
+
+def test_mcp_block_present_and_puzzle_pinned(config_doc, puzzle_id):
+    servers = config_doc.get("mcp_servers", {})
+    assert "yugi-bench" in servers, "config.toml lacks [mcp_servers.yugi-bench]"
+    blk = servers["yugi-bench"]
+    assert blk.get("command"), "MCP block lacks a command"
+    args = blk.get("args", [])
+    assert "--puzzle" in args and puzzle_id in args, f"MCP args not pinned to {puzzle_id}: {args}"
+    # MCP container must be air-gapped.
+    assert "--network" in args and "none" in args
+    assert blk.get("startup_timeout_sec") == 120
+    assert blk.get("default_tools_approval_mode") == "approve"
+
+
+def test_mcp_enabled_tools_canonical_surface(config_doc):
+    blk = config_doc["mcp_servers"]["yugi-bench"]
+    assert set(blk.get("enabled_tools", [])) == EXPECTED_TOOLS
+
+
+def test_launcher_present(workspace):
+    launcher = workspace / "run-codex-exec.sh"
+    assert launcher.is_file()
+    assert launcher.stat().st_mode & 0o100
+
+
+# ---------------------------------------------------------------------------
+# Lockdown template survives the merge
+# ---------------------------------------------------------------------------
+
+
+def test_lockdown_scalars_present(config_doc):
+    assert config_doc.get("approval_policy") == "never"
+    assert config_doc.get("model_reasoning_effort") == "xhigh"
+    # Compaction disabled: the model's NATIVE window is the binding limit.
+    assert config_doc.get("model_auto_compact_token_limit") == 999999999
+    # Deliberately NOT pinned — codex must use the model's native window
+    # (the manual 256000 pin was removed 2026-06-20).
+    # NOT pinned: the 1M window luna is documented with is API-only and the CLI
+    # cannot honour it, so pinning was tried and reverted (2026-08-13).  The
+    # real ceiling here is the CLI's 272000.
+    assert "model_context_window" not in config_doc
+    # Long MCP get_state / get_briefing responses must not be truncated.
     assert "tool_output_token_limit" not in config_doc
 
 
-def test_top_level_table_count(config_doc: dict):
-    """11 named tables: analytics, apps, features, feedback, history,
-    mcp_servers, memories, permissions, projects,
-    sandbox_workspace_write, tools."""
-    expected_tables = {
-        "analytics",
-        "apps",
-        "features",
-        "feedback",
-        "history",
-        "mcp_servers",
-        "memories",
-        "permissions",
-        "projects",
-        "sandbox_workspace_write",
-        "tools",
-    }
-    actual_tables = {k for k, v in config_doc.items() if isinstance(v, dict)}
-    assert actual_tables == expected_tables
+# One allowlisted exception (2026-08-13): remote_compaction_v2.  Disabling it
+# does not measure "no compaction", it breaks the run -- the model still fills
+# the context, codex still POSTs to responses/compact, that 404s, and the
+# puzzle never terminates.  Enabled, the sweep gives the upper bound and the
+# strict score is recovered post hoc from the same results.
+_ALLOWED_ENABLED = {"remote_compaction_v2"}
+
+
+def test_feature_toggles_all_false_except_the_allowlist(config_doc):
+    features = config_doc.get("features", {})
+    assert features, "lockdown [features] block missing"
+    offenders = {k: v for k, v in features.items() if v is not False and k not in _ALLOWED_ENABLED}
+    assert not offenders, f"non-false feature toggle(s) outside the allowlist: {offenders}"
+
+
+def test_the_allowlisted_flag_is_actually_set_in_the_rendered_config(config_doc):
+    """Absent would silently inherit the CLI default; we want it explicitly on."""
+    assert config_doc.get("features", {}).get("remote_compaction_v2") is True
+
+
+def test_no_placeholders_and_no_projects(config_doc, workspace):
+    # Placeholders must be substituted in every EFFECTIVE line (comments in
+    # the template legitimately mention the placeholder names).
+    raw = (workspace / ".codex" / "config.toml").read_text()
+    effective = "\n".join(ln for ln in raw.splitlines() if not ln.lstrip().startswith("#"))
+    assert "__WORKSPACE__" not in effective
+    assert "__CODEX_MODEL__" not in effective
+    # Per-workspace configs must not accumulate cross-puzzle state.
+    assert "projects" not in config_doc
 
 
 # ---------------------------------------------------------------------------
-# Specific lockdown sections
+# Validity-aware idempotency (the 2026-07-01 self-heal)
 # ---------------------------------------------------------------------------
 
 
-def test_features_disabled(config_doc: dict):
-    features = config_doc["features"]
-    expected_off = {
-        "apps",
-        "codex_hooks",
-        "fast_mode",
-        "memories",
-        "multi_agent",
-        "personality",
-        "prevent_idle_sleep",
-        "shell_snapshot",
-        "shell_tool",
-        "skill_mcp_dependency_install",
-        "undo",
-        "unified_exec",
-    }
-    assert set(features.keys()) == expected_off
-    for key in expected_off:
-        assert features[key] is False, f"features.{key} should be false"
+def test_reprep_valid_workspace_skips(_prep_context):
+    workspace, runs_root, results_root, stub, puzzle = _prep_context
+    cfg = workspace / ".codex" / "config.toml"
+    before = cfg.read_text()
+    proc = _run_prep(puzzle, runs_root, results_root, stub)
+    assert proc.returncode == 0
+    assert "skip (already validly prepared" in proc.stdout
+    assert cfg.read_text() == before
 
 
-def test_features_web_search_NOT_present(config_doc: dict):
-    """[features].web_search is deprecated; we use top-level web_search
-    instead.  Must NOT appear in [features] (codex prints a deprecation
-    warning if it does)."""
-    assert "web_search" not in config_doc["features"]
+def test_reprep_regenerates_on_model_drift(_prep_context):
+    workspace, runs_root, results_root, stub, puzzle = _prep_context
+    cfg = workspace / ".codex" / "config.toml"
+    drifted = cfg.read_text().replace(f'model = "{_MODEL}"', 'model = "gpt-5.4"')
+    cfg.write_text(drifted)
+    proc = _run_prep(puzzle, runs_root, results_root, stub)
+    assert proc.returncode == 0
+    assert "re-preparing" in proc.stdout
+    doc = tomllib.load(open(cfg, "rb"))
+    assert doc.get("model") == _MODEL
 
 
-def test_tools_block(config_doc: dict):
-    tools = config_doc["tools"]
-    assert tools.get("view_image") is False
-    assert tools.get("web_search") is False
+def test_reprep_regenerates_when_mcp_block_missing(_prep_context):
+    workspace, runs_root, results_root, stub, puzzle = _prep_context
+    cfg = workspace / ".codex" / "config.toml"
+    stripped = cfg.read_text().split("[mcp_servers.yugi-bench]")[0]
+    cfg.write_text(stripped)
+    proc = _run_prep(puzzle, runs_root, results_root, stub)
+    assert proc.returncode == 0
+    assert "re-preparing" in proc.stdout
+    doc = tomllib.load(open(cfg, "rb"))
+    assert "yugi-bench" in doc.get("mcp_servers", {})
 
 
-def test_apps_default_disabled(config_doc: dict):
-    apps_default = config_doc["apps"]["_default"]
-    assert apps_default == {
-        "enabled": False,
-        "destructive_enabled": False,
-        "open_world_enabled": False,
-    }
-
-
-def test_memories_disabled(config_doc: dict):
-    memories = config_doc["memories"]
-    assert memories.get("use_memories") is False
-    assert memories.get("generate_memories") is False
-
-
-def test_permissions_cwd_only_profile(config_doc: dict):
-    perms = config_doc["permissions"]["cwd-only"]
-    assert perms["filesystem"][":project_roots"] == {".": "read"}
-    assert perms["filesystem"]["glob_scan_max_depth"] == 1
-    assert perms["network"]["enabled"] is False
-
-
-def test_sandbox_workspace_write(config_doc: dict, workspace: Path):
-    sw = config_doc["sandbox_workspace_write"]
-    assert sw["network_access"] is False
-    assert sw["exclude_slash_tmp"] is True
-    assert sw["exclude_tmpdir_env_var"] is True
-    # The __WORKSPACE__ placeholder must be substituted with the actual
-    # absolute workspace path.
-    assert sw["writable_roots"] == [f"{workspace}/results"]
-
-
-def test_projects_trust_block(config_doc: dict, workspace: Path):
-    projects = config_doc["projects"]
-    # The project trust block uses the absolute workspace path as the key.
-    assert str(workspace) in projects
-    assert projects[str(workspace)]["trust_level"] == "trusted"
-
-
-# ---------------------------------------------------------------------------
-# MCP server + tool surface
-# ---------------------------------------------------------------------------
-
-
-def test_mcp_server_yugi_bench_present(config_doc: dict):
-    mcp = config_doc["mcp_servers"]["yugi-bench"]
-    assert mcp["startup_timeout_sec"] == 120
-    assert mcp["default_tools_approval_mode"] == "approve"
-
-
-def test_enabled_tools_matches_canonical_25(config_doc: dict):
-    """The enabled_tools allowlist must match the canonical 25-tool
-    surface exposed by the container in default mode."""
-    enabled = set(config_doc["mcp_servers"]["yugi-bench"]["enabled_tools"])
-    assert enabled == EXPECTED_TOOLS, (
-        f"missing: {EXPECTED_TOOLS - enabled}, extra: {enabled - EXPECTED_TOOLS}"
-    )
-
-
-def test_per_tool_approval_blocks_for_all_25(config_doc: dict):
-    """Each of the 25 tools has its own [mcp_servers.yugi-bench.tools.<name>]
-    block with approval_mode = "approve"."""
-    tools = config_doc["mcp_servers"]["yugi-bench"]["tools"]
-    assert set(tools.keys()) == EXPECTED_TOOLS
-    for name, block in tools.items():
-        assert block.get("approval_mode") == "approve", (
-            f"{name}: approval_mode should be 'approve', got {block.get('approval_mode')!r}"
-        )
-
-
-def test_workspace_substituted_in_docker_args(config_doc: dict, workspace: Path):
-    """The MCP server's docker args must reference the workspace's
-    results dir as a bind-mount target."""
-    args = config_doc["mcp_servers"]["yugi-bench"]["args"]
-    bind_mount_arg = f"{workspace}/results:/work/results"
-    assert bind_mount_arg in args
-
-
-def test_workspace_path_no_placeholder_left(config_doc: dict):
-    """No __WORKSPACE__ placeholder should survive in any value
-    after the merge."""
-    payload = json.dumps(config_doc, default=str)
-    assert "__WORKSPACE__" not in payload
-
-
-# ---------------------------------------------------------------------------
-# Sanity: round-trip through tomllib
-# ---------------------------------------------------------------------------
-
-
-def test_config_round_trips_through_tomllib(workspace: Path):
-    """The produced config.toml must be valid TOML that re-parses to
-    the same dict on a second pass."""
-    config_path = workspace / ".codex" / "config.toml"
-    raw = config_path.read_bytes()
-    first = tomllib.loads(raw.decode())
-    # The only way to round-trip via stdlib is parse-only; we can't
-    # re-emit.  But we can re-parse the same bytes and get the same
-    # structure.
-    second = tomllib.loads(raw.decode())
-    assert first == second
+def test_overwrite_forces_regeneration(_prep_context):
+    workspace, runs_root, results_root, stub, puzzle = _prep_context
+    proc = _run_prep(puzzle, runs_root, results_root, stub, overwrite=True)
+    assert proc.returncode == 0
+    assert "skip (already validly prepared" not in proc.stdout

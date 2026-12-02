@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Yugi-bench one-step setup.
 #
-# Clones pinned upstream sources into ./vendor/, builds libocgcore,
+# Clones pinned upstream sources into ./vendor/, patches and builds libocgcore,
 # installs Python deps via uv (or pip), and verifies the harness
 # end-to-end via engine.replay against the shipped solutions/ —
 # zero API calls, zero spend.
@@ -60,26 +60,67 @@ log()  { printf '[setup] %s\n' "$*"; }
 die()  { printf '[setup] ERROR: %s\n' "$*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing required tool: $1${2:+ ($2)}"; }
 
-# --- 1. Tool check ---
+# The ref a present component is at: a git checkout's HEAD, or the stamp setup.sh writes beside a copied one.
+present_ref() {  # $1 dir
+    if [ -d "$1/.git" ]; then
+        git -C "$1" rev-parse HEAD 2>/dev/null
+    elif [ -f "$1/.yugi-bench-ref" ]; then
+        cat "$1/.yugi-bench-ref"
+    fi
+}
+# A component that is already present must be at its pinned ref, or the build would silently use another one;
+# --force fetches the pinned ref instead.
+check_ref() {  # $1 name, $2 dir, $3 pinned ref
+    got="$(present_ref "$2")"
+    if [ -z "$got" ]; then
+        log "WARNING: cannot tell which $1 ref $2 holds (no git checkout, no stamp); --force fetches ${3:0:8}"
+    elif [ "$got" != "$3" ]; then
+        die "$1 in $2 is at ${got:0:12}, not the pinned ${3:0:12}; re-run with --force to fetch the pinned ref"
+    fi
+}
+
+# --- 1. Tool check (the compiler and premake5 only when the engine is built, below) ---
 log "checking required tools..."
 need git
-need g++       "C++17 compiler — Debian/Ubuntu: 'apt install build-essential' / Fedora: 'dnf install gcc-c++' / macOS: 'xcode-select --install'"
-need make
-need premake5  "premake5 — Debian: 'apt install premake4' isn't enough, install premake5 from https://premake.github.io/ or your package manager"
 need "$PYTHON" "Python 3.11 or newer"
 
 DYLIB_SUFFIX="libocgcore.so"
 [ "$(uname -s)" = "Darwin" ] && DYLIB_SUFFIX="libocgcore.dylib"
 
-# --- 2. ygopro-core: clone (recursively, for the lua submodule) + build ---
+# --- 2. ygopro-core: clone (recursively, for the lua submodule), patch, build ---
 OCGCORE_DIR="$VENDOR/ygopro-core"
 DYLIB_OUT="$OCGCORE_DIR/bin/release/$DYLIB_SUFFIX"
+# patches/ygopro-core/ holds fixes that make the engine behave the same whatever the C++ toolchain (each patch says
+# why). A build records the set it was made with, and one made without the current set is rebuilt.
+OCGCORE_PATCHES=("$REPO_ROOT"/patches/ygopro-core/*.patch)
+PATCH_ID="$(cat "${OCGCORE_PATCHES[@]}" | git hash-object --stdin)"
+PATCH_STAMP="$OCGCORE_DIR/bin/release/.yugi-bench-patches"
 
-if [ -f "$DYLIB_OUT" ] && [ "$FORCE" -eq 0 ]; then
+if [ -f "$DYLIB_OUT" ] && [ "$FORCE" -eq 0 ] && [ "$(cat "$PATCH_STAMP" 2>/dev/null)" = "$PATCH_ID" ]; then
+    check_ref ygopro-core "$OCGCORE_DIR" "$OCGCORE_REF"
     log "ocgcore already built: $DYLIB_OUT (skip; --force to rebuild)"
 else
+    if [ -f "$DYLIB_OUT" ] && [ "$FORCE" -eq 0 ]; then
+        log "ocgcore was built without the current patches/ygopro-core/ set; rebuilding"
+    fi
+    need g++       "C++17 compiler — Debian/Ubuntu: 'apt install build-essential' / Fedora: 'dnf install gcc-c++' / macOS: 'xcode-select --install'"
+    need make
+    need premake5  "premake5 — Debian: 'apt install premake4' isn't enough, install premake5 from https://premake.github.io/ or your package manager"
     mkdir -p "$VENDOR" "$OCGCORE_DIR"
-    if [ ! -d "$OCGCORE_DIR/.git" ]; then
+    if [ -d "$OCGCORE_DIR/.git" ] && [ "$(present_ref "$OCGCORE_DIR")" != "$OCGCORE_REF" ]; then
+        log "moving ygopro-core to ${OCGCORE_REF:0:8}..."
+        # The patches are the only edits setup.sh makes to the engine source; undo them so the checkout can move.
+        # Any other local edit stops the checkout, loudly.
+        for p in "${OCGCORE_PATCHES[@]}"; do
+            if git -C "$OCGCORE_DIR" apply --reverse --check "$p" 2>/dev/null; then
+                git -C "$OCGCORE_DIR" apply --reverse "$p"
+            fi
+        done
+        ( cd "$OCGCORE_DIR" \
+            && git -c core.filemode=false fetch --depth 1 --quiet origin "$OCGCORE_REF" \
+            && git -c core.filemode=false checkout --quiet FETCH_HEAD \
+            && git -c core.filemode=false submodule update --init --recursive --depth 1 --quiet )
+    elif [ ! -d "$OCGCORE_DIR/.git" ]; then
         log "fetching ygopro-core @ ${OCGCORE_REF:0:8} (shallow, by SHA)..."
         ( cd "$OCGCORE_DIR" \
             && git -c core.filemode=false init --quiet \
@@ -91,16 +132,27 @@ else
         log "ygopro-core already populated"
     fi
 
+    for p in "${OCGCORE_PATCHES[@]}"; do
+        if git -C "$OCGCORE_DIR" apply --reverse --check "$p" 2>/dev/null; then
+            log "patch already applied: $(basename "$p")"
+        else
+            log "applying $(basename "$p")..."
+            git -C "$OCGCORE_DIR" apply "$p" || die "$(basename "$p") does not apply to ygopro-core ${OCGCORE_REF:0:8}"
+        fi
+    done
+
     log "generating build files (premake5 gmake2)..."
     ( cd "$OCGCORE_DIR" && premake5 gmake2 >/dev/null )
     log "building ocgcoreshared (config=release, jobs=$JOBS)..."
     make -C "$OCGCORE_DIR/build" ocgcoreshared config=release -j"$JOBS"
     [ -f "$DYLIB_OUT" ] || die "build finished but $DYLIB_OUT is missing"
+    printf '%s\n' "$PATCH_ID" > "$PATCH_STAMP"
 fi
 
 # --- 3. BabelCDB: copy the .cdb files we use into vendor/distribution/expansions/ ---
 DB_DIR="$VENDOR/distribution/expansions"
 if [ -f "$DB_DIR/cards.cdb" ] && [ "$FORCE" -eq 0 ]; then
+    check_ref BabelCDB "$DB_DIR" "$BABEL_REF"
     log "card DB already in place (skip)"
 else
     log "fetching BabelCDB @ ${BABEL_REF:0:8} (shallow, by SHA)..."
@@ -119,12 +171,14 @@ else
                goat-entries.cdb; do
         [ -f "$tmp/$opt" ] && cp "$tmp/$opt" "$DB_DIR/" || true
     done
+    printf '%s\n' "$BABEL_REF" > "$DB_DIR/.yugi-bench-ref"
     log "  installed $(ls "$DB_DIR" | wc -l) .cdb files"
 fi
 
 # --- 4. CardScripts: clone directly as distribution/script ---
 SCRIPT_DIR="$VENDOR/distribution/script"
 if [ -d "$SCRIPT_DIR/.git" ] && [ "$FORCE" -eq 0 ]; then
+    check_ref CardScripts "$SCRIPT_DIR" "$SCRIPTS_REF"
     log "scripts already in place (skip; --force to refresh)"
 else
     [ -e "$SCRIPT_DIR" ] && rm -rf "$SCRIPT_DIR"
@@ -142,6 +196,7 @@ fi
 #        --puzzle-root vendor/puzzles).
 PUZZLES_DIR="$VENDOR/puzzles"
 if [ -d "$PUZZLES_DIR/.git" ] && [ "$FORCE" -eq 0 ]; then
+    check_ref Puzzles "$PUZZLES_DIR" "$PUZZLES_REF"
     log "puzzles already in place (skip; --force to refresh)"
 else
     [ -e "$PUZZLES_DIR" ] && rm -rf "$PUZZLES_DIR"
@@ -154,30 +209,64 @@ else
         && git -c core.filemode=false checkout --quiet FETCH_HEAD )
 fi
 
-# --- 6. Python deps (uv if available, else pip) ---
+# --- 6. Python deps (uv if available, else pip) — installed into a venv ---
+# A venv keeps deps isolated from the system Python and side-steps the
+# cross-platform pain of PEP-668 "externally-managed" guards on recent
+# Debian/Ubuntu (`pip install` without --break-system-packages refuses;
+# `uv pip install` without --system refuses).  Both `uv` and `python -m venv`
+# fall through to the same .venv path so the post-install steps + the
+# runtime entry points all bind to the venv's Python uniformly.
+VENV="$REPO_ROOT/.venv"
 if [ "$SKIP_PIP" -eq 1 ]; then
     log "skipping Python deps (--skip-pip)"
 else
     if command -v uv >/dev/null 2>&1; then
-        log "installing Python deps via uv..."
-        uv pip install -r "$REPO_ROOT/requirements.txt"
+        if [ ! -f "$VENV/bin/python" ] || [ "$FORCE" -eq 1 ]; then
+            log "creating .venv via uv..."
+            uv venv --quiet "$VENV"
+        fi
+        log "installing Python deps via uv into .venv..."
+        VIRTUAL_ENV="$VENV" uv pip install --quiet -r "$REPO_ROOT/requirements.txt"
     else
-        log "uv not found, falling back to pip (consider installing uv: https://docs.astral.sh/uv/)..."
-        "$PYTHON" -m pip install -r "$REPO_ROOT/requirements.txt"
+        log "uv not found, falling back to python -m venv + pip (consider installing uv: https://docs.astral.sh/uv/)..."
+        if [ ! -f "$VENV/bin/python" ] || [ "$FORCE" -eq 1 ]; then
+            "$PYTHON" -m venv "$VENV"
+        fi
+        "$VENV/bin/python" -m pip install --quiet --upgrade pip
+        "$VENV/bin/python" -m pip install --quiet -r "$REPO_ROOT/requirements.txt"
     fi
+    # Subsequent setup.sh steps + the user-facing entry points should bind
+    # to the venv's Python so the deps just installed are actually visible.
+    PYTHON="$VENV/bin/python"
 fi
 
 # --- 7. Build the lean dataset locally from upstream Puzzles ---
 # Nothing Konami-derived ships from this repo.  build_benchmark.py
 # walks vendor/puzzles/ (ProjectIgnis/Puzzles upstream cloned in step 5)
-# and produces the full 217-puzzle data/yugioh_bench.jsonl.  --lean
+# and produces the full 216-puzzle data/yugioh_bench.jsonl.  --lean
 # omits card_details + the rendered prompt; those Konami-derived bulk
 # text fields are joined back locally in step 8 from the user's
 # BabelCDB clone in vendor/distribution/expansions.
 LEAN_JSONL="$REPO_ROOT/data/yugioh_bench.jsonl"
 VERIFIED_JSONL="$REPO_ROOT/data/yugioh_bench_verified.jsonl"
 mkdir -p "$REPO_ROOT/data"
-if [ ! -f "$LEAN_JSONL" ] || [ "$FORCE" -eq 1 ]; then
+# The repo ships only the selection, data/selection/ (instance_id and
+# complexity rating per row, no Konami-owned content), so the prep/batch
+# harness works on a fresh checkout.  The engine replay path and the runner
+# need the FULL row shape (lua_setup, card_ids, game_state, gold_solution,
+# ...), built here into data/, which git ignores.  A checkout from before the
+# selection moved may still hold the stripped form at data/yugioh_bench.jsonl:
+# detect it by sampling the first row for `lua_setup`, and rebuild.
+NEED_REBUILD=0
+if [ ! -f "$LEAN_JSONL" ]; then
+    NEED_REBUILD=1
+elif [ "$FORCE" -eq 1 ]; then
+    NEED_REBUILD=1
+elif ! "$PYTHON" -c "import json,sys; d=json.loads(open(sys.argv[1]).readline()); sys.exit(0 if 'lua_setup' in d else 1)" "$LEAN_JSONL" 2>/dev/null; then
+    log "existing lean dataset is the stripped selection-only form (no lua_setup); rebuilding"
+    NEED_REBUILD=1
+fi
+if [ "$NEED_REBUILD" -eq 1 ]; then
     log "building lean dataset from vendor/puzzles ($LEAN_JSONL)..."
     OW=""
     [ -f "$LEAN_JSONL" ] && OW="--overwrite"
@@ -191,6 +280,40 @@ if [ ! -f "$VERIFIED_JSONL" ] || [ "$LEAN_JSONL" -nt "$VERIFIED_JSONL" ] || [ "$
 else
     log "verified subset already present: $VERIFIED_JSONL (skip; --force to regenerate)"
 fi
+# The build must reproduce the shipped selection exactly: the same puzzles, in
+# the same order, each script byte for byte (script_sha256), with the same
+# complexity ratings, and the same verified subset.  A different upstream (a
+# pin moved, a vendor tree from another checkout, a script edited in place)
+# shows here rather than as a different benchmark.
+log "checking the build against the shipped selection (data/selection/)..."
+"$PYTHON" - "$LEAN_JSONL" "$REPO_ROOT/data/selection/yugioh_bench.jsonl" \
+    "$VERIFIED_JSONL" "$REPO_ROOT/data/selection/yugioh_bench_verified.jsonl" <<'PY' \
+    || die "the built dataset does not match data/selection/ (see above); is vendor/ at the pinned refs?"
+import json, sys
+
+TOP = ("instance_id", "script_sha256")
+
+def rows(path, fields):
+    out = []
+    for line in open(path):
+        if line.strip():
+            d = json.loads(line)
+            out.append(tuple(d.get(f) if f in TOP else (d.get("metadata") or {}).get(f) for f in fields))
+    return out
+
+ok = True
+for built, shipped, fields in ((sys.argv[1], sys.argv[2], ("instance_id", "script_sha256", "complexity")),
+                               (sys.argv[3], sys.argv[4], ("instance_id",))):
+    a, b = rows(built, fields), rows(shipped, fields)
+    if a != b:
+        ok = False
+        missing = sorted(set(x[0] for x in b) - set(x[0] for x in a))
+        extra = sorted(set(x[0] for x in a) - set(x[0] for x in b))
+        changed = sorted(x[0] for x, y in zip(a, b) if x[0] == y[0] and x != y)
+        print(f"  {built}: {len(a)} rows against {len(b)} shipped; missing {missing[:5]}, extra {extra[:5]}, "
+              f"changed {changed[:5]}", file=sys.stderr)
+sys.exit(0 if ok else 1)
+PY
 
 # --- 8. Reconstitute the Konami-derived bulk text fields ---
 # src/dataset/enrich.py joins card_details + the rendered prompt back

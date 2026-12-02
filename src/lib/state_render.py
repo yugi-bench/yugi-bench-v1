@@ -13,10 +13,14 @@ normally-hidden information:
 Used by:
 - N-attempts bulk mode prompts (always omniscient — the model has to
   plan everything upfront)
-- Fully interactive mode with ``--forage`` (omniscient as the initial
-  state baseline)
-- Fully interactive mode without ``--forage`` (visible-only — model
-  gets only what the engine reveals as gameplay progresses)
+- Fully interactive mode without ``--forage`` (the default): the system
+  prompt carries the omniscient state of the puzzle's start, and each
+  later observation is the acting player's view (``engine.state``)
+- Fully interactive mode with ``--forage``: no state in the system
+  prompt; the model reads it with ``get_state``, which renders either
+  player's view on request
+
+``render_visible_state`` is not used by either mode.
 """
 
 from __future__ import annotations

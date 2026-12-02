@@ -60,6 +60,6 @@ echo
 echo "Prep one puzzle session:"
 echo "    ./agent-mcp-eval/codex/prep-session.sh yugioh_puzzle_42ffb7a8"
 echo
-echo "Prep a batch of N puzzles (full 217 by default; --strategy verified-easy"
+echo "Prep a batch of N puzzles (full 216 by default; --strategy verified-easy"
 echo "for the 133-puzzle Konami-gold subset):"
 echo "    ./agent-mcp-eval/codex/prep-batch.sh --count 10"
